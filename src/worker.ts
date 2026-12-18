@@ -4,7 +4,8 @@ import { handle } from "./app";
 import { purgeOld, type Env } from "./db";
 import { runAll } from "./relay";
 
-export const PURGE_CRON = "17 4 * * *";
+// Must match the second cron in wrangler.toml. (Not exported: a Worker entry may only export handlers.)
+const PURGE_CRON = "17 4 * * *";
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
