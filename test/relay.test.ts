@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { purgeOld } from "../src/db";
 import { hmacBase64, SIGNATURE_HEADER } from "../src/destinations";
-import { LIMITS } from "../src/relay";
+import { LIMITS, runAll } from "../src/relay";
 import { Harness, MIN } from "./harness";
 
 let t: Harness;
@@ -245,9 +245,11 @@ describe("failures", () => {
 describe("housekeeping", () => {
   it("forgets finished records after 30 days", async () => {
     await t.setup(10);
-    t.tally.answer("formA", t.now, { q1: "Alex" });
+    const sid = t.tally.answer("formA", t.now, { q1: "Alex" });
     await t.advance(20);
     expect(t.rows("SELECT * FROM deliveries")).toHaveLength(1);
+    t.tally.remove("formA", sid);
+    await t.advance(10);
     await purgeOld(t.env, t.now + 31 * 24 * 60 * MIN);
     expect(t.rows("SELECT * FROM deliveries")).toHaveLength(0);
   });
@@ -402,5 +404,124 @@ describe("fixes from review", () => {
     t.tally.subs.formA!.push(...saved);
     await t.advance(40);
     expect(events("PARTIAL_RESPONSE").map((e) => e.data.submissionId)).toEqual([sid]);
+  });
+});
+
+describe("fixes from the second review", () => {
+  it("a 401 for one response doesn't stall the account while the key works", async () => {
+    await t.setup(10);
+    await t.post("/dashboard/forms/formB/settings", { enabled: "1", idle_minutes: "10" });
+    await t.post("/dashboard/forms/formB/destinations", { kind: "webhook", url: "https://other.example.com/x" });
+    const bad = t.tally.answer("formA", t.now, { q1: "Hidden" });
+    const realFetch = t.tally.fetch;
+    t.tally.fetch = async (input, init) => (input.endsWith(`/submissions/${bad}`) ? new Response("{}", { status: 401 }) : realFetch(input, init));
+    await t.advance(15);
+    t.tally.answer("formB", t.now, { n1: "b@example.com" });
+    await t.advance(20);
+    expect(t.net.bodies("other.example.com")).toHaveLength(1);
+    expect(t.rows("SELECT key_status FROM accounts")).toEqual([{ key_status: "ok" }]);
+    const row = t.rows<{ attempts: number; last_error: string }>("SELECT attempts, last_error FROM deliveries WHERE submission_id = ?", bad)[0]!;
+    expect(row.attempts).toBeGreaterThanOrEqual(1);
+    expect(row.last_error).toContain("refused");
+  });
+
+  it("a 401 listing one form doesn't stop the other forms", async () => {
+    await t.setup(10);
+    await t.post("/dashboard/forms/formB/settings", { enabled: "1", idle_minutes: "10" });
+    await t.post("/dashboard/forms/formB/destinations", { kind: "webhook", url: "https://other.example.com/x" });
+    const realFetch = t.tally.fetch;
+    t.tally.fetch = async (input, init) => (input.includes("/forms/formA/submissions") ? new Response("{}", { status: 401 }) : realFetch(input, init));
+    t.tally.answer("formB", t.now, { n1: "b@example.com" });
+    await t.advance(30);
+    expect(t.net.bodies("other.example.com")).toHaveLength(1);
+    expect(t.rows<{ last_error: string }>("SELECT last_error FROM forms WHERE form_id = 'formA'")[0]!.last_error).toContain("refused");
+  });
+
+  it("only marks the key invalid when /users/me refuses it too", async () => {
+    await t.setup(10);
+    const realFetch = t.tally.fetch;
+    t.tally.fetch = async (input, init) => (input.endsWith("/users/me") ? new Response("{}", { status: 503 }) : realFetch(input, init));
+    t.tally.failWith = { status: 401, count: 1 };
+    await t.advance(6);
+    expect(t.rows("SELECT key_status FROM accounts")).toEqual([{ key_status: "ok" }]);
+  });
+
+  it("holds a delivery for the backoff when Tally rate-limits a send", async () => {
+    await t.setup(10);
+    const sid = t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(10);
+    const realFetch = t.tally.fetch;
+    let hits = 0;
+    t.tally.fetch = async (input, init) => {
+      if (input.endsWith(`/submissions/${sid}`)) {
+        hits++;
+        return new Response("{}", { status: 429 });
+      }
+      return realFetch(input, init);
+    };
+    await t.advance(4);
+    expect(hits).toBeLessThanOrEqual(1);
+    t.tally.fetch = realFetch;
+    await t.advance(10);
+    expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+  });
+
+  it("shares runs between accounts when one has a backlog", async () => {
+    await t.setup(10);
+    for (let i = 0; i < 40; i++) t.tally.answer("formA", t.now, { q1: `p${i}` });
+    await t.advance(10);
+    // A second account connects in another browser and gets one partial.
+    const other = new Harness();
+    other.env = t.env;
+    other.raw = t.raw;
+    other.now = t.now;
+    other.tally.user = { id: "user2", fullName: "Eve", email: "eve@example.com", subscriptionPlan: "PRO" };
+    other.tally.keys = new Set(["tly-eve-key-0000000"]);
+    await other.connect("tly-eve-key-0000000");
+    await other.post("/dashboard/forms/formA/settings", { enabled: "1", idle_minutes: "10" });
+    await other.post("/dashboard/forms/formA/destinations", { kind: "webhook", url: "https://eve.example.com/x" });
+    other.tally.answer("formA", t.now, { q1: "Eve's" });
+    const both = async (input: string, init?: RequestInit) => {
+      const key = new Headers(init?.headers).get("Authorization") ?? "";
+      return key.includes("eve") ? other.net.fetch(input, init) : t.net.fetch(input, init);
+    };
+    for (let m = 0; m < 15; m++) {
+      t.now += MIN;
+      await runAll(t.env, both, () => t.now);
+    }
+    // Destination POSTs carry no Tally key, so they all land in t.net.
+    expect(t.net.bodies("eve.example.com")).toHaveLength(1);
+  });
+
+  it("still sends 'completed' when someone finishes more than 30 days later", async () => {
+    await t.setup(10);
+    const sid = t.tally.answer("formA", t.now, { q1: "Slow" });
+    await t.advance(20);
+    for (let d = 0; d < 35; d++) {
+      t.now += 12 * 60 * MIN;
+      await t.run();
+      t.now += 12 * 60 * MIN;
+      await t.run();
+      await purgeOld(t.env, t.now);
+    }
+    t.tally.complete("formA", sid, t.now);
+    await t.advance(10);
+    expect(events("PARTIAL_COMPLETED")).toHaveLength(1);
+  });
+
+  it("doesn't send the gap in a burst after a form couldn't be read for days", async () => {
+    await t.setup(10);
+    t.tally.answer("formA", t.now, { q1: "First" });
+    await t.advance(20);
+    const realFetch = t.tally.fetch;
+    t.tally.fetch = async (input, init) => (input.includes("/forms/formA/submissions") ? new Response("{}", { status: 500 }) : realFetch(input, init));
+    t.tally.answer("formA", t.now, { q1: "During outage" });
+    for (let d = 0; d < 3 * 24 * 12; d++) {
+      t.now += 5 * MIN;
+      await t.run();
+    }
+    t.tally.fetch = realFetch;
+    await t.advance(30);
+    expect(events("PARTIAL_RESPONSE").map((e) => e.data.fields[0].value)).toEqual(["First"]);
   });
 });

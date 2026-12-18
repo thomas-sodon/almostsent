@@ -34,6 +34,7 @@ export interface FormRow {
   idle_minutes: number;
   enabled_at: number;
   last_polled_at: number | null;
+  last_ok_at: number | null;
   last_error: string | null;
 }
 
@@ -128,7 +129,14 @@ const DAY = 86_400_000;
  */
 export async function purgeOld(env: Env, now: number): Promise<void> {
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM deliveries WHERE created_at < ?").bind(now - 30 * DAY),
+    // Keep the record that a partial reached a destination while the partial is still open,
+    // because a "completed" event only goes where the partial went.
+    env.DB.prepare(
+      `DELETE FROM deliveries WHERE created_at < ?
+         AND NOT (event_type = 'PARTIAL_RESPONSE' AND status = 'sent' AND EXISTS (
+           SELECT 1 FROM partials p WHERE p.account_id = deliveries.account_id AND p.form_id = deliveries.form_id
+             AND p.submission_id = deliveries.submission_id AND p.completed_at IS NULL AND p.gone_at IS NULL))`,
+    ).bind(now - 30 * DAY),
     env.DB.prepare("DELETE FROM partials WHERE last_seen_at < ?").bind(now - 30 * DAY),
   ]);
 }

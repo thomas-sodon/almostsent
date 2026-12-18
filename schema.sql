@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS forms (
   idle_minutes INTEGER NOT NULL DEFAULT 30,
   enabled_at INTEGER NOT NULL,       -- partials last active before this are never sent
   last_polled_at INTEGER,
+  -- Last time a poll of this form succeeded; a long gap moves enabled_at forward.
+  last_ok_at INTEGER,
   last_error TEXT,
   PRIMARY KEY (account_id, form_id)
 );

@@ -26,6 +26,8 @@ export const LIMITS = {
   partialPages: 4,
   pageSize: 500,
   accountsPerRun: 25,
+  /** Per account and run, so one account's backlog can't take a whole run. */
+  sendsPerRun: 20,
   maxAttempts: 6,
   /** Longer than any run can last, so a lock never expires while its run is still going. */
   lockMs: 16 * MIN,
@@ -121,8 +123,7 @@ export async function runAll(rawEnv: Env, fetchFn: Fetch, clock: () => number, b
          AND ((a.next_poll_at <= ? AND EXISTS (SELECT 1 FROM forms f JOIN destinations d ON d.account_id = f.account_id AND d.form_id = f.form_id
                                                WHERE f.account_id = a.id AND f.enabled = 1))
               OR EXISTS (SELECT 1 FROM deliveries v WHERE v.account_id = a.id AND v.status IN ('pending','sending') AND v.next_attempt_at <= ?))
-       ORDER BY MIN(a.next_poll_at, COALESCE((SELECT MIN(next_attempt_at) FROM deliveries v
-                                               WHERE v.account_id = a.id AND v.status IN ('pending','sending')), a.next_poll_at))
+       ORDER BY COALESCE(a.last_run_at, 0)
        LIMIT ?`,
     )
       .bind(now, now, now, LIMITS.accountsPerRun)
@@ -159,38 +160,28 @@ async function runAccount(run: Run, acct: AccountRow, lock: number, pollNow: boo
     return;
   }
   const tally = new Tally(key, run.fetch);
-  const sendState = { calls: 0, cache: new Map<string, Loaded | "gone">() };
+  const state: RunState = { calls: 0, sends: 0, cache: new Map(), keyOk: undefined, backoffMs: nextBackoff(acct) * 1000 };
   let note: string | null = null;
   try {
     // Send what's already queued first, so polling can never crowd out sending.
-    await sendDue(run, acct, tally, sendState);
+    await sendDue(run, acct, tally, state);
     if (pollNow) {
-      const polled = await pollAccount(run, acct, tally);
-      if (!polled) note = "There was more to check than fits in one run, so some forms are checked less often.";
-      await sendDue(run, acct, tally, sendState);
+      const result = await pollAccount(run, acct, tally, state);
+      if (!result.complete) note = "There was more to check than fits in one run, so some forms are checked less often.";
+      if (result.queued) await sendDue(run, acct, tally, state);
       await finishRun("last_error = ?, backoff_s = 0", note);
     } else {
-      await finishRun("backoff_s = backoff_s");
+      await finishRun("backoff_s = 0");
     }
   } catch (e) {
     if (e instanceof OutOfBudget) {
       // Picked up again at the next run; nothing was left half done.
       await finishRun("last_error = ?", note);
     } else if (e instanceof TallyError && e.keyInvalid) {
-      // Tally has also been seen to answer 401 for a single form, so check the key itself.
-      let stillGood = false;
-      if (run.budget.has(1, 0)) {
-        try {
-          await tally.me();
-          stillGood = true;
-        } catch {
-          // Treat as invalid.
-        }
-      }
-      if (stillGood) await finishRun("last_error = ?", "Tally refused a request for one of your forms. We'll keep trying.");
-      else await finishRun("key_status = 'invalid', last_error = ?", e.userMessage);
+      // Only rethrown once /users/me has also refused the key (see keyStillWorks).
+      await finishRun("key_status = 'invalid', last_error = ?", e.userMessage);
     } else if (e instanceof TallyError && e.rateLimited) {
-      const backoff = Math.min(Math.max(acct.backoff_s * 2, 300), 3600);
+      const backoff = nextBackoff(acct);
       await finishRun("backoff_s = ?, next_poll_at = ?, last_error = ?", backoff, run.clock() + backoff * 1000, e.userMessage);
     } else {
       const msg = e instanceof TallyError ? e.userMessage : "Something went wrong on our side. We'll try again shortly.";
@@ -200,8 +191,42 @@ async function runAccount(run: Run, acct: AccountRow, lock: number, pollNow: boo
   }
 }
 
-/** Returns false if it ran out of room before checking every form. */
-async function pollAccount(run: Run, acct: AccountRow, tally: Tally): Promise<boolean> {
+function nextBackoff(acct: AccountRow): number {
+  return Math.min(Math.max(acct.backoff_s * 2, 300), 3600);
+}
+
+interface RunState {
+  /** Tally calls made for sending. */
+  calls: number;
+  sends: number;
+  cache: Map<string, Loaded | "gone">;
+  /** Whether /users/me accepted the key this run, once checked. */
+  keyOk: boolean | undefined;
+  /** How long to hold a delivery if Tally rate-limits us. */
+  backoffMs: number;
+}
+
+/**
+ * Tally has been seen to answer 401 for one form while the key itself still works. So before
+ * treating a 401 as a dead key, ask /users/me, once per run. Throws OutOfBudget if there's no
+ * room to ask, and passes on errors other than a 401, so a key is only marked invalid when
+ * Tally clearly refused it.
+ */
+async function keyStillWorks(run: Run, tally: Tally, state: RunState): Promise<boolean> {
+  if (state.keyOk !== undefined) return state.keyOk;
+  if (!run.budget.has(1, 0)) throw new OutOfBudget();
+  try {
+    await tally.me();
+    state.keyOk = true;
+  } catch (e) {
+    if (e instanceof TallyError && e.keyInvalid) state.keyOk = false;
+    else throw e;
+  }
+  return state.keyOk;
+}
+
+/** Checks the forms; says whether it got through all of them, and whether it queued anything. */
+async function pollAccount(run: Run, acct: AccountRow, tally: Tally, state: RunState): Promise<{ complete: boolean; queued: number }> {
   const { env, budget } = run;
   budget.need(0, 1);
   const forms = (
@@ -215,15 +240,31 @@ async function pollAccount(run: Run, acct: AccountRow, tally: Tally): Promise<bo
   ).results;
   const start = tally.calls;
   const pollBudget = () => LIMITS.pollCalls - (tally.calls - start);
+  let queued = 0;
   for (const form of forms) {
     // A form poll takes at least one list call and a handful of queries.
-    if (pollBudget() < 1 || !budget.has(1, 6)) return false;
+    if (pollBudget() < 1 || !budget.has(1, 6)) return { complete: false, queued };
     try {
-      await pollForm(run, acct, form, tally, pollBudget);
+      queued += await pollForm(run, acct, form, tally, pollBudget);
     } catch (e) {
-      if (e instanceof OutOfBudget) return false;
-      if (e instanceof TallyError && (e.keyInvalid || e.rateLimited)) throw e;
-      const msg = e instanceof TallyError ? e.userMessage : "Something went wrong reading this form.";
+      if (e instanceof OutOfBudget) return { complete: false, queued };
+      if (e instanceof TallyError && e.rateLimited) throw e;
+      if (e instanceof TallyError && e.keyInvalid) {
+        let ok: boolean;
+        try {
+          ok = await keyStillWorks(run, tally, state);
+        } catch (x) {
+          if (x instanceof OutOfBudget) return { complete: false, queued };
+          throw x;
+        }
+        if (!ok) throw e;
+      }
+      const msg =
+        e instanceof TallyError && e.keyInvalid
+          ? "Tally refused this key access to this form. Check the key's user can still see it."
+          : e instanceof TallyError
+            ? e.userMessage
+            : "Something went wrong reading this form.";
       if (!(e instanceof TallyError)) console.error("form poll failed", form.form_id, e instanceof Error ? e.message : e);
       budget.need(0, 1);
       await env.DB.prepare("UPDATE forms SET last_error = ?, last_polled_at = ? WHERE account_id = ? AND form_id = ?")
@@ -231,12 +272,17 @@ async function pollAccount(run: Run, acct: AccountRow, tally: Tally): Promise<bo
         .run();
     }
   }
-  return true;
+  return { complete: true, queued };
 }
 
-export async function pollForm(run: Run, acct: AccountRow, form: FormRow, tally: Tally, callsLeft: () => number): Promise<void> {
+/** Returns how many events it queued. */
+export async function pollForm(run: Run, acct: AccountRow, form: FormRow, tally: Tally, callsLeft: () => number): Promise<number> {
   const { env, budget } = run;
   const now = run.clock();
+  // If this form couldn't be read for over a day, start its line again from now, so the gap
+  // isn't sent in a burst (and partials whose records were purged meanwhile aren't sent twice).
+  const enabledAt = form.last_ok_at !== null && now - form.last_ok_at > 24 * 60 * MIN ? now : form.enabled_at;
+  let queued = 0;
   const subs: TallySubmission[] = [];
   let complete = false;
   for (let page = 1; page <= LIMITS.partialPages; page++) {
@@ -298,7 +344,8 @@ export async function pollForm(run: Run, acct: AccountRow, form: FormRow, tally:
     }
     const alreadyDone = row?.forwarded_at != null || row?.completed_at != null;
     const lastActivityAt = Math.max(activity, row?.last_activity_at ?? 0);
-    if (!alreadyDone && lastActivityAt >= form.enabled_at && now - lastActivityAt >= idleMs) {
+    if (!alreadyDone && lastActivityAt >= enabledAt && now - lastActivityAt >= idleMs) {
+      queued++;
       group.push(
         env.DB.prepare(
           "UPDATE partials SET forwarded_at = ?, gone_at = NULL WHERE account_id = ? AND form_id = ? AND submission_id = ? AND forwarded_at IS NULL",
@@ -378,6 +425,7 @@ export async function pollForm(run: Run, acct: AccountRow, form: FormRow, tally:
           ),
         ];
         await writeGroups(run, [group]);
+        queued++;
       } else {
         await writeGroups(run, [
           [env.DB.prepare("UPDATE partials SET gone_at = ? WHERE account_id = ? AND form_id = ? AND submission_id = ?").bind(now, ...where)],
@@ -387,9 +435,11 @@ export async function pollForm(run: Run, acct: AccountRow, form: FormRow, tally:
   }
 
   budget.need(0, 1);
-  await env.DB.prepare("UPDATE forms SET last_polled_at = ?, last_error = ? WHERE account_id = ? AND form_id = ?")
+  await env.DB.prepare("UPDATE forms SET last_polled_at = ?, last_ok_at = ?, enabled_at = ?, last_error = ? WHERE account_id = ? AND form_id = ?")
     .bind(
       now,
+      now,
+      enabledAt,
       complete
         ? null
         : `This form has more than ${(LIMITS.partialPages * LIMITS.pageSize).toLocaleString("en-US")} unfinished responses. Only the first ${(LIMITS.partialPages * LIMITS.pageSize).toLocaleString("en-US")} Tally lists are checked, and "finished later" messages are paused for it.`,
@@ -397,6 +447,7 @@ export async function pollForm(run: Run, acct: AccountRow, form: FormRow, tally:
       form.form_id,
     )
     .run();
+  return queued;
 }
 
 function submittedAt(s: TallySubmission): number | null {
@@ -426,43 +477,40 @@ interface Loaded {
   submission: TallySubmission;
 }
 
-async function sendDue(run: Run, acct: AccountRow, tally: Tally, state: { calls: number; cache: Map<string, Loaded | "gone"> }): Promise<void> {
+type DueRow = DeliveryRow & {
+  respondent_id: string | null;
+  form_name: string | null;
+  form_enabled: number | null;
+  dest_kind: string | null;
+  dest_url_enc: string | null;
+  dest_secret_enc: string | null;
+};
+
+async function sendDue(run: Run, acct: AccountRow, tally: Tally, state: RunState): Promise<void> {
   const { env, budget } = run;
-  if (!budget.has(0, 3)) return;
+  if (!budget.has(0, 2) || state.sends >= LIMITS.sendsPerRun) return;
   const now = run.clock();
-  // Deliveries for forms that were turned off don't go out.
-  await env.DB.prepare(
-    `UPDATE deliveries SET status = 'dropped', last_error = 'The form was turned off before this was sent.'
-     WHERE account_id = ? AND status IN ('pending','sending')
-       AND form_id IN (SELECT form_id FROM forms WHERE account_id = ? AND enabled = 0)`,
-  )
-    .bind(acct.id, acct.id)
-    .run();
+  // One query for everything the sends need.
   const due = (
     await env.DB.prepare(
-      `SELECT v.*, p.respondent_id FROM deliveries v
+      `SELECT v.*, p.respondent_id, f.name AS form_name, f.enabled AS form_enabled,
+              d.kind AS dest_kind, d.url_enc AS dest_url_enc, d.secret_enc AS dest_secret_enc
+       FROM deliveries v
        LEFT JOIN partials p ON p.account_id = v.account_id AND p.form_id = v.form_id AND p.submission_id = v.submission_id
+       LEFT JOIN forms f ON f.account_id = v.account_id AND f.form_id = v.form_id
+       LEFT JOIN destinations d ON d.id = v.destination_id
        WHERE v.account_id = ? AND v.status IN ('pending','sending') AND v.next_attempt_at <= ?
-       ORDER BY v.next_attempt_at, v.created_at LIMIT 50`,
+       ORDER BY v.next_attempt_at, v.created_at LIMIT ?`,
     )
-      .bind(acct.id, now)
-      .all<DeliveryRow & { respondent_id: string | null }>()
+      .bind(acct.id, now, LIMITS.sendsPerRun - state.sends)
+      .all<DueRow>()
   ).results;
-  if (!due.length) return;
-  if (!budget.has(0, 2)) return;
-  const destinations = new Map(
-    (await env.DB.prepare("SELECT * FROM destinations WHERE account_id = ?").bind(acct.id).all<DestinationRow>()).results.map((d) => [d.id, d]),
-  );
-  const formNames = new Map(
-    (await env.DB.prepare("SELECT form_id, name FROM forms WHERE account_id = ?").bind(acct.id).all<{ form_id: string; name: string }>()).results.map(
-      (f) => [f.form_id, f.name],
-    ),
-  );
 
   for (const d of due) {
     const key = `${d.form_id}/${d.submission_id}`;
     const needsTally = d.event_type === "PARTIAL_RESPONSE" && !state.cache.has(key);
     // Claim, maybe one Tally call, the send, and recording the result.
+    if (state.sends >= LIMITS.sendsPerRun) return;
     if (needsTally && state.calls >= LIMITS.sendCalls) return;
     if (!budget.has(needsTally ? 2 : 1, 4)) return;
     const t = run.clock();
@@ -472,6 +520,7 @@ async function sendDue(run: Run, acct: AccountRow, tally: Tally, state: { calls:
       .bind(t + LIMITS.leaseMs, d.id, t)
       .run();
     if (claimed.meta.changes !== 1) continue;
+    state.sends++;
     const retryLater = (error: string) => {
       const last = d.attempts + 1 >= LIMITS.maxAttempts;
       return env.DB.prepare(
@@ -480,12 +529,16 @@ async function sendDue(run: Run, acct: AccountRow, tally: Tally, state: { calls:
         .bind(last ? "failed" : "pending", run.clock() + RETRY_MS[Math.min(d.attempts, RETRY_MS.length - 1)]!, error, d.id)
         .run();
     };
-    const dest = destinations.get(d.destination_id);
-    if (!dest) {
+    if (!d.dest_kind || !d.dest_url_enc) {
       await finish(run, d.id, "dropped", "The destination was removed.");
       continue;
     }
-    const formName = formNames.get(d.form_id) ?? d.form_id;
+    if (d.form_enabled !== 1) {
+      await finish(run, d.id, "dropped", "The form was turned off before this was sent.");
+      continue;
+    }
+    const dest = { kind: d.dest_kind, url_enc: d.dest_url_enc, secret_enc: d.dest_secret_enc };
+    const formName = d.form_name ?? d.form_id;
     let event: RelayEvent;
     if (d.event_type === "PARTIAL_COMPLETED") {
       event = {
@@ -508,11 +561,27 @@ async function sendDue(run: Run, acct: AccountRow, tally: Tally, state: { calls:
           const one = await tally.submission(d.form_id, d.submission_id);
           loaded = one.submission ? { questions: one.questions ?? [], submission: one.submission } : "gone";
         } catch (e) {
+          const putBack = (at: number) =>
+            env.DB.prepare("UPDATE deliveries SET status = 'pending', next_attempt_at = ? WHERE id = ?").bind(at, d.id).run();
           if (e instanceof TallyError && e.notFound) loaded = "gone";
-          else if (e instanceof TallyError && (e.keyInvalid || e.rateLimited)) {
-            // Not this delivery's fault: put it back as it was, and stop the run.
-            await env.DB.prepare("UPDATE deliveries SET status = 'pending', next_attempt_at = ? WHERE id = ?").bind(run.clock(), d.id).run();
+          else if (e instanceof TallyError && e.rateLimited) {
+            // Not this delivery's fault: hold it for the backoff, and stop the run.
+            await putBack(run.clock() + state.backoffMs);
             throw e;
+          } else if (e instanceof TallyError && e.keyInvalid) {
+            let ok: boolean;
+            try {
+              ok = await keyStillWorks(run, tally, state);
+            } catch (x) {
+              await putBack(run.clock());
+              throw x;
+            }
+            if (!ok) {
+              await putBack(run.clock());
+              throw e;
+            }
+            await retryLater("Tally refused this key access to this response.");
+            continue;
           } else {
             await retryLater(e instanceof TallyError ? `Couldn't read the response from Tally: ${e.userMessage}` : "Couldn't read the response from Tally.");
             continue;
@@ -550,7 +619,7 @@ async function finish(run: Run, id: string, status: "sent" | "dropped", error: s
     .run();
 }
 
-export async function deliver(env: Env, fetchFn: Fetch, dest: DestinationRow, event: RelayEvent) {
+export async function deliver(env: Env, fetchFn: Fetch, dest: Pick<DestinationRow, "kind" | "url_enc" | "secret_enc">, event: RelayEvent) {
   const url = await decrypt(env.TOKEN_KEY, dest.url_enc);
   const secret = dest.secret_enc ? await decrypt(env.TOKEN_KEY, dest.secret_enc) : null;
   return send(fetchFn, dest.kind as Kind, url, secret, event);

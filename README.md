@@ -23,7 +23,7 @@ AlmostSent only reads from Tally. It never creates, changes or deletes anything 
 - For each partial: the submission id, respondent id, and when it was seen, sent and completed.
 - Delivery history (time, destination, result).
 
-Delivery history and ids are deleted 30 days after they were last needed. A sent partial that's still unfinished in Tally is kept while Tally keeps listing it, so it isn't sent twice.
+Delivery history and ids are deleted 30 days after they were last needed. A sent partial that's still unfinished in Tally, and the record of where it went, are kept while Tally keeps listing it, so it isn't sent twice and `PARTIAL_COMPLETED` can still follow.
 
 **Answers are never stored.** They're fetched from Tally when an event is sent and passed straight to the destination. "Disconnect" deletes everything from the live database at once; Cloudflare's D1 Time Travel keeps restore points for up to 30 days.
 
@@ -111,7 +111,7 @@ Apps Script runs `doPost` and then answers with a redirect. AlmostSent counts th
 
 You need a Cloudflare account and Node.js 22.13 or later.
 
-**Free or Paid?** Each cron run is one Worker invocation. On Workers Free an invocation gets 50 subrequests, 50 D1 queries and 10 ms of CPU, so AlmostSent sizes every run to fit (45 fetches and 45 queries) and spreads larger backlogs over the following minutes. That's fine for a few forms with light traffic. For more, or if runs hit the CPU limit, use Workers Paid and set `WORKERS_PLAN = "paid"` in `wrangler.toml`.
+**Free or Paid?** Each cron run is one Worker invocation. On Workers Free an invocation gets 50 subrequests, 50 D1 queries and 10 ms of CPU, so AlmostSent sizes every run to fit (45 fetches and 45 queries) and spreads larger backlogs over the following minutes. Each account with nothing to send costs about 7 queries a run, so Free polls roughly 30 single-form accounts every 5 minutes. That's fine for a few forms with light traffic. For more, or if runs hit the CPU limit, use Workers Paid and set `WORKERS_PLAN = "paid"` in `wrangler.toml`.
 
 ```sh
 git clone https://github.com/thomas-sodon/almostsent && cd almostsent

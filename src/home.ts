@@ -83,7 +83,7 @@ export function homeBody(signedIn: boolean): Raw {
 <li>Your key is stored encrypted (AES-GCM) and used only to read your forms.</li>
 <li><strong>Answers aren't stored.</strong> They're fetched from Tally at the moment they're sent and passed straight on. The database keeps your Tally name, email and plan, your encrypted key, form names and settings, and ids and times. No answers.</li>
 <li>Webhook, Slack and Discord addresses are stored encrypted, because they work like passwords.</li>
-<li>Delivery history (when, where, whether it worked; no answers) is deleted after 30 days. So are ids, except for a sent response that's still unfinished in Tally, which is kept while Tally keeps it, so it isn't sent twice.</li>
+<li>Delivery history (when, where, whether it worked; no answers) is deleted after 30 days. So are ids, except for a sent response that's still unfinished in Tally: its ids and delivery record are kept while Tally keeps it, so it isn't sent twice and a "completed" message can still follow.</li>
 <li>No ads, no analytics, no trackers, and nothing is sold or shared.</li>
 <li>"Disconnect" deletes everything we hold about you from the live database at once. Cloudflare's automatic database backups keep it for up to 30 more days, then it's gone. Then delete the key in Tally too.</li>
 </ul>
@@ -121,7 +121,7 @@ export function privacyBody(): Raw {
 <li><strong>Your Tally account:</strong> your Tally user id, name, email, plan, and your API key, encrypted.</li>
 <li><strong>Your settings:</strong> which forms are on, the wait time, and your destination addresses (encrypted) with their signing secrets (encrypted).</li>
 <li><strong>Ids and times for unfinished responses:</strong> the submission id, the respondent id Tally assigns, and when we saw it, sent it, or saw it completed. Not the answers.</li>
-<li><strong>Delivery history:</strong> when an event was sent, to which destination, and any error. Deleted after 30 days.</li>
+<li><strong>Delivery history:</strong> when an event was sent, to which destination, and any error. Deleted after 30 days, except the record that a still-unfinished response was sent, which is kept while Tally keeps that response.</li>
 </ul>
 <h2>What isn't stored</h2>
 <p>The answers in your forms. They're read from Tally when an event is sent, passed to the destination you chose, and not written down. There are no analytics, ads or trackers, and only a sign-in cookie.</p>
