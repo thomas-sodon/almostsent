@@ -85,6 +85,8 @@ export interface PageOptions {
   /** Full-width layout: the body brings its own containers. */
   wide?: boolean;
   description?: string;
+  /** Signed-in pages: never cached, so secrets and history don't linger after sign-out. */
+  private?: boolean;
 }
 
 let baseUrl = "";
@@ -123,7 +125,7 @@ export function page(title: string, body: Raw, opts: PageOptions = {}): Response
       "X-Content-Type-Options": "nosniff",
       // no-transform keeps proxies from changing the page. On Cloudflare it also stops
       // Web Analytics from injecting its script, which this page promises not to have.
-      "Cache-Control": "no-transform",
+      "Cache-Control": opts.private ? "no-store, private, no-transform" : "no-transform",
     },
   });
 }

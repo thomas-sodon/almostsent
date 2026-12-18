@@ -29,6 +29,7 @@ const SAMPLE = `{
   "eventType": "PARTIAL_RESPONSE",
   "createdAt": "2026-12-18T15:31:02.000Z",
   "data": {
+    "responseId": "GG6z5L",
     "submissionId": "GG6z5L",
     "respondentId": "jzQdR9",
     "formId": "mexJoq",
@@ -41,8 +42,11 @@ const SAMPLE = `{
     "fields": [
       { "key": "question_EKOE2N", "label": "Name", "type": "INPUT_TEXT", "value": "Alex" },
       { "key": "question_w4Q4Xn", "label": "Email", "type": "INPUT_EMAIL", "value": "alex@example.com" },
-      { "key": "question_3Nrpl3", "label": "What do you want help with?", "type": "TEXTAREA", "value": null }
-    ]
+      { "key": "question_3Nrpl3", "label": "What do you want help with?", "type": "TEXTAREA", "value": null },
+      …
+    ],
+    "submissionPreviewUrl": "https://tally.so/…",
+    "submissionPdfUrl": null
   }
 }`;
 
@@ -51,7 +55,7 @@ export function homeBody(signedIn: boolean): Raw {
   return h`<section class="hero">
 <p class="muted small" style="margin:0 0 6px">Free and open source, for Tally Pro forms</p>
 <h1>Hear about the people who leave your Tally form halfway.</h1>
-<p class="lead">Tally Pro can save the answers of people who start your form but never press Submit. Tally doesn't send those answers to your integrations or email you about them. AlmostSent does. Once someone has stopped answering for a while (30 minutes, or whatever you choose), it sends what they typed to your webhook, a Slack channel or a Discord channel, once.</p>
+<p class="lead">Tally Pro can save the answers of people who start your form but never press Submit. Tally doesn't send those answers to your integrations or email you about them. AlmostSent does. Once someone has stopped answering for a while (30 minutes, or whatever you choose), it sends what they typed to your webhook, a Slack channel or a Discord channel, once per response.</p>
 <div class="cta">${start}<span class="small muted">Free, no ads, MIT-licensed. <a href="https://github.com/thomas-sodon/almostsent">Read the code</a> or run your own copy.</span></div>
 <p class="note">AlmostSent is an independent app. It isn't made by or affiliated with Tally.</p>
 </section>
@@ -68,36 +72,36 @@ export function homeBody(signedIn: boolean): Raw {
 <li><strong>Turn on partial submissions in Tally</strong> for the form (Form settings, then Partial submissions). This is a Tally Pro feature.</li>
 <li><strong>Connect with a Tally API key.</strong> Make one in Tally under Settings, then API keys, and paste it here.</li>
 <li><strong>Pick a form, a wait time and where to send.</strong> Your own webhook (for Make, n8n, Zapier, Pipedream, Google Sheets or your code), a Slack incoming webhook, or a Discord webhook.</li>
-<li><strong>That's it.</strong> Every 5 minutes AlmostSent checks for unfinished responses. When one has had no new answer for your wait time, it's sent. If that person comes back and submits later, a short "completed" message follows, so you can stop chasing them.</li>
+<li><strong>That's it.</strong> About every 5 minutes AlmostSent checks for unfinished responses. When one has had no new answer for your wait time, it's sent. If Tally then shows that the person came back and submitted, a short "completed" message follows, so you can stop chasing them.</li>
 </ol>
 
 <h2 id="access">What it can access, and what it keeps</h2>
 <div class="card">
 <p><strong>A Tally API key can't be limited.</strong> Tally keys carry all the permissions of the user who made them, so whoever holds one can read and change everything that user can. AlmostSent only ever reads: it lists your forms and reads their submissions. It never creates, changes or deletes anything in Tally. You can check that in the <a href="https://github.com/thomas-sodon/almostsent/blob/main/src/tally.ts">code</a>.</p>
-<p><strong>If you'd rather not hand a key to anyone, run your own copy.</strong> It's one Cloudflare Worker and a small database, and the free Cloudflare plan is enough. The README explains how.</p>
+<p><strong>If you'd rather not hand a key to anyone, run your own copy.</strong> It's one Cloudflare Worker and a small database. Cloudflare's free plan handles light use (each run is sized to fit its limits); busier setups need Workers Paid. The README explains how.</p>
 <ul class="plain">
 <li>Your key is stored encrypted (AES-GCM) and used only to read your forms.</li>
-<li><strong>Answers aren't stored.</strong> They're fetched from Tally at the moment they're sent, then dropped. The database keeps only ids, times and your settings.</li>
+<li><strong>Answers aren't stored.</strong> They're fetched from Tally at the moment they're sent and passed straight on. The database keeps your Tally name, email and plan, your encrypted key, form names and settings, and ids and times. No answers.</li>
 <li>Webhook, Slack and Discord addresses are stored encrypted, because they work like passwords.</li>
-<li>Delivery history (when, where, whether it worked; no answers) is deleted after 30 days.</li>
+<li>Delivery history (when, where, whether it worked; no answers) is deleted after 30 days. So are ids, except for a sent response that's still unfinished in Tally, which is kept while Tally keeps it, so it isn't sent twice.</li>
 <li>No ads, no analytics, no trackers, and nothing is sold or shared.</li>
-<li>"Disconnect" deletes everything we hold about you at once. Then delete the key in Tally too.</li>
+<li>"Disconnect" deletes everything we hold about you from the live database at once. Cloudflare's automatic database backups keep it for up to 30 more days, then it's gone. Then delete the key in Tally too.</li>
 </ul>
 <p class="small muted">Your respondents haven't pressed Submit, but Tally already saves these answers once partial submissions are on. Make sure your form's privacy notice covers how you use them.</p>
 </div>
 
 <h2>What your webhook receives</h2>
-<p>A JSON POST shaped like Tally's own webhook, with <code>eventType</code> <code>PARTIAL_RESPONSE</code>, then <code>PARTIAL_COMPLETED</code> if the person finishes later. Each webhook gets its own signing secret. The <code>AlmostSent-Signature</code> header is the base64 HMAC-SHA256 of the body, the same scheme Tally uses for <code>Tally-Signature</code>. Unanswered questions have <code>"value": null</code>. Answers are passed on as Tally's API returns them.</p>
+<p>A JSON POST shaped like Tally's own webhook, with <code>eventType</code> <code>PARTIAL_RESPONSE</code>, then <code>PARTIAL_COMPLETED</code> if the person finishes later. Each webhook gets its own signing secret. The <code>AlmostSent-Signature</code> header is the base64 HMAC-SHA256 of the body, the same scheme Tally uses for <code>Tally-Signature</code>. Unanswered questions have <code>"value": null</code>. Answers are passed on as Tally's API returns them. Delivery is at least once: a retry after a timeout can repeat an event, so use <code>eventId</code> to drop duplicates. A shortened example:</p>
 <pre>${SAMPLE}</pre>
 
 <h2 id="limits">Limits, honestly</h2>
 <ul class="plain">
 <li>It needs Tally Pro, because only Pro forms save unfinished responses.</li>
-<li>It checks every 5 minutes, so messages arrive a few minutes after the wait time, not to the second.</li>
+<li>It checks about every 5 minutes, so messages arrive a few minutes after the wait time, not to the second.</li>
 <li>Responses that were last touched before you turned a form on aren't sent, so turning it on doesn't flood you with old ones.</li>
 <li>Tally doesn't save signatures in unfinished responses, so they can't be passed on.</li>
 <li>It doesn't email your respondents. To send a "come back and finish" reminder, point the webhook at the email tool you already use.</li>
-<li>For forms with more than 2,000 unfinished responses, only the newest are checked.</li>
+<li>For forms with more than 2,000 unfinished responses, only the first 2,000 Tally lists are checked, and "completed" messages pause for that form.</li>
 <li>If the key stops working (deleted, or its owner left the Tally organization), sending stops and the dashboard says so.</li>
 </ul>
 
@@ -126,6 +130,6 @@ export function privacyBody(): Raw {
 <h2>Your respondents</h2>
 <p>You (the form owner) decide to collect unfinished responses and where they go, so you're responsible for telling your respondents. AlmostSent acts on your behalf. To remove a respondent's data, delete their submission in Tally; AlmostSent never held their answers.</p>
 <h2>Deleting everything</h2>
-<p>"Disconnect and delete my data" on the dashboard deletes your account, settings and history at once. Then delete the API key in Tally (Settings, then API keys). Ids we haven't needed for 30 days are deleted automatically.</p>
+<p>"Disconnect and delete my data" on the dashboard deletes your account, settings and history at once. Then delete the API key in Tally (Settings, then API keys). Cloudflare's automatic database backups keep deleted data for up to 30 days. Ids are deleted automatically 30 days after we last saw them in Tally.</p>
 <p><a href="/">Back to AlmostSent</a></p>`;
 }

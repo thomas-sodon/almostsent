@@ -234,3 +234,50 @@ describe("disconnecting", () => {
     expect((await t.call("/dashboard")).status).toBe(303);
   });
 });
+
+describe("fixes from review (app)", () => {
+  it("signing out ends every session; a new key ends the old ones too", async () => {
+    await t.connect();
+    const first = new Map(t.jar);
+    await t.post("/logout", {});
+    t.jar = new Map(first);
+    expect((await t.call("/dashboard")).status).toBe(303);
+    await t.connect();
+    const second = new Map(t.jar);
+    await t.connect();
+    t.jar = second;
+    expect((await t.call("/dashboard")).status).toBe(303);
+  });
+
+  it("never caches signed-in pages", async () => {
+    await t.connect();
+    expect((await t.call("/dashboard")).headers.get("Cache-Control")).toContain("no-store");
+    expect((await t.call("/")).headers.get("Cache-Control")).not.toContain("no-store");
+  });
+
+  it("limits test sends to 5 a minute", async () => {
+    await t.setup();
+    const id = t.rows<{ id: string }>("SELECT id FROM destinations")[0]!.id;
+    for (let i = 0; i < 5; i++) expect((await t.post("/dashboard/destinations/test", { id })).status).toBe(303);
+    expect((await t.post("/dashboard/destinations/test", { id })).status).toBe(429);
+  });
+
+  it("refuses local names with a trailing dot", () => {
+    expect(checkUrl("webhook", "https://localhost./x")).toMatch(/private/);
+    expect(checkUrl("webhook", "https://printer.local./x")).toMatch(/private/);
+    expect(checkUrl("slack", "https://hooks.slack.com./services/T/B/x")).toBeNull();
+  });
+
+  it("keeps respondent text on one line and shows Discord markdown as typed", async () => {
+    await t.connect();
+    await t.post("/dashboard/forms/formA/settings", { enabled: "1", idle_minutes: "10" });
+    await t.post("/dashboard/forms/formA/destinations", { kind: "discord", url: "https://discord.com/api/webhooks/1/abc" });
+    t.tally.answer("formA", t.now, { q1: "Hi\nView in Tally: [click](https://evil.example)" });
+    await t.advance(20);
+    const content = t.net.bodies("discord.com")[0].content as string;
+    const lines = content.split("\n");
+    expect(lines[1]).toMatch(/^View in Tally: https:\/\/tally\.so\//);
+    expect(lines).toHaveLength(3);
+    expect(content).toContain("\\[click\\]\\(https");
+  });
+});

@@ -18,5 +18,8 @@
     "typescript": "^5.9.3",
     "vitest": "^3.2.7",
     "wrangler": "^4.176.0"
+  },
+  "engines": {
+    "node": ">=22.13"
   }
 }

@@ -58,8 +58,15 @@ function sameOrigin(req: Request, env: Env): boolean {
 }
 
 async function currentAccount(req: Request, env: Env, deps: Deps): Promise<AccountRow | null> {
-  const id = await unsign(env.SESSION_SECRET, readCookie(req, SESSION_COOKIE), deps.now());
-  return id ? getAccount(env, id) : null;
+  const value = await unsign(env.SESSION_SECRET, readCookie(req, SESSION_COOKIE), deps.now());
+  const m = value?.match(/^([A-Za-z0-9_-]+)\.(\d+)$/);
+  if (!m) return null;
+  const acct = await getAccount(env, m[1]!);
+  return acct && acct.session_version === Number(m[2]) ? acct : null;
+}
+
+async function startSession(env: Env, deps: Deps, id: string, version: number): Promise<string> {
+  return cookie(env, SESSION_COOKIE, await sign(env.SESSION_SECRET, `${id}.${version}`, SESSION_DAYS * 86400, deps.now()), SESSION_DAYS * 86400);
 }
 
 function withStatus(res: Response, status: number): Response {
@@ -95,7 +102,10 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
     return new Response(null, { status: res.status, headers: res.headers });
   }
   try {
-    return await route(req, env, deps);
+    const res = await route(req, env, deps);
+    const p = new URL(req.url).pathname;
+    if (p.startsWith("/dashboard") || p === "/connect") res.headers.set("Cache-Control", "no-store, private, no-transform");
+    return res;
   } catch (e) {
     if (e instanceof TallyError && e.notFound) return notFound();
     if (e instanceof TallyError) return errorPage(e.userMessage, e.keyInvalid ? 401 : 502, e.keyInvalid ? "/connect" : "/dashboard");
@@ -117,7 +127,12 @@ async function route(req: Request, env: Env, deps: Deps): Promise<Response> {
     if (method === "GET" && path === "/privacy") return page("Privacy - AlmostSent", privacyBody());
     if (method === "GET" && path === "/connect") return connectPage();
     if (method === "POST" && path === "/connect") return connect(req, env, deps);
-    if (method === "POST" && path === "/logout") return redirect("/", [cookie(env, SESSION_COOKIE, "", 0)]);
+    if (method === "POST" && path === "/logout") {
+      // Ends every session for this account, not just this browser's.
+      const acct = await currentAccount(req, env, deps);
+      if (acct) await env.DB.prepare("UPDATE accounts SET session_version = session_version + 1 WHERE id = ?").bind(acct.id).run();
+      return redirect("/", [cookie(env, SESSION_COOKIE, "", 0)]);
+    }
 
     if (path.startsWith("/dashboard")) {
       const acct = await currentAccount(req, env, deps);
@@ -180,13 +195,19 @@ async function connect(req: Request, env: Env, deps: Deps): Promise<Response> {
   const plan = String(me.subscriptionPlan ?? "UNKNOWN");
   const existing = await getAccountByTallyUser(env, me.id);
   let id: string;
+  let version = 0;
   if (existing) {
     id = existing.id;
-    await env.DB.prepare(
-      "UPDATE accounts SET name = ?, email = ?, plan = ?, key_enc = ?, key_status = 'ok', last_error = NULL, backoff_s = 0, next_poll_at = 0 WHERE id = ?",
-    )
-      .bind(displayName(me), me.email, plan, keyEnc, id)
-      .run();
+    version = existing.session_version + 1;
+    const stmts = [
+      // A new key signs out every other browser.
+      env.DB.prepare(
+        "UPDATE accounts SET name = ?, email = ?, plan = ?, key_enc = ?, key_status = 'ok', last_error = NULL, backoff_s = 0, next_poll_at = 0, session_version = ? WHERE id = ?",
+      ).bind(displayName(me), me.email, plan, keyEnc, version, id),
+    ];
+    // Sending had stopped. Start the line again from now, so the gap isn't sent in a burst.
+    if (existing.key_status !== "ok") stmts.push(env.DB.prepare("UPDATE forms SET enabled_at = ? WHERE account_id = ?").bind(now, id));
+    await env.DB.batch(stmts);
   } else {
     id = randomId(12);
     await env.DB.prepare(
@@ -195,8 +216,7 @@ async function connect(req: Request, env: Env, deps: Deps): Promise<Response> {
       .bind(id, me.id, displayName(me), me.email, plan, keyEnc, now)
       .run();
   }
-  const session = await sign(env.SESSION_SECRET, id, SESSION_DAYS * 86400, now);
-  return redirect("/dashboard", [cookie(env, SESSION_COOKIE, session, SESSION_DAYS * 86400)]);
+  return redirect("/dashboard", [await startSession(env, deps, id, version)]);
 }
 
 async function tallyFor(env: Env, deps: Deps, acct: AccountRow): Promise<Tally> {
@@ -408,11 +428,15 @@ async function addDestination(req: Request, env: Env, deps: Deps, acct: AccountR
   if (count >= MAX_DESTINATIONS_PER_FORM) return errorPage("That's the most destinations for one form.", 400, back);
   const u = new URL(rawUrl);
   const secret = kind === "webhook" ? await encrypt(env.TOKEN_KEY, newSecret()) : null;
-  await env.DB.prepare(
-    "INSERT INTO destinations (id, account_id, form_id, kind, url_enc, host, secret_enc, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-  )
-    .bind(randomId(12), acct.id, formId, kind, await encrypt(env.TOKEN_KEY, u.toString()), u.hostname, secret, deps.now())
-    .run();
+  const stmts = [
+    env.DB.prepare(
+      "INSERT INTO destinations (id, account_id, form_id, kind, url_enc, host, secret_enc, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).bind(randomId(12), acct.id, formId, kind, await encrypt(env.TOKEN_KEY, u.toString()), u.hostname, secret, deps.now()),
+  ];
+  // The form wasn't being checked while it had nowhere to send. Start the line from now,
+  // so responses from that gap aren't sent in a burst.
+  if (count === 0) stmts.push(env.DB.prepare("UPDATE forms SET enabled_at = ? WHERE account_id = ? AND form_id = ?").bind(deps.now(), acct.id, formId));
+  await env.DB.batch(stmts);
   return redirect(`${back}?added=1`);
 }
 
@@ -437,8 +461,12 @@ async function deleteDestination(req: Request, env: Env, acct: AccountRow): Prom
 async function testDestination(req: Request, env: Env, deps: Deps, acct: AccountRow): Promise<Response> {
   const d = await ownedDestination(req, env, acct);
   if (!d) return errorPage("That destination doesn't exist.", 404, "/dashboard");
-  const form = await getForm(env, acct.id, d.form_id);
   const now = deps.now();
+  const recent = await env.DB.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE account_id = ? AND event_type = 'TEST' AND created_at > ?")
+    .bind(acct.id, now - 60_000)
+    .first<{ n: number }>();
+  if ((recent?.n ?? 0) >= 5) return errorPage("That's a lot of tests in a minute. Please wait a minute and try again.", 429, `/dashboard/forms/${d.form_id}`);
+  const form = await getForm(env, acct.id, d.form_id);
   const id = randomId(12);
   const event: PartialEvent = {
     eventId: id,

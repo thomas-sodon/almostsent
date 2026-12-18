@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS accounts (
   next_poll_at INTEGER NOT NULL DEFAULT 0,
   poll_lock_until INTEGER NOT NULL DEFAULT 0,
   backoff_s INTEGER NOT NULL DEFAULT 0,
+  -- Bumped on sign-out and reconnect, so old session cookies stop working.
+  session_version INTEGER NOT NULL DEFAULT 0,
   last_run_at INTEGER,
   last_error TEXT
 );
@@ -82,3 +84,5 @@ CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries (account_id, status, nex
 CREATE INDEX IF NOT EXISTS deliveries_form ON deliveries (account_id, form_id, created_at);
 CREATE INDEX IF NOT EXISTS partials_open ON partials (account_id, form_id, completed_at, gone_at);
 CREATE INDEX IF NOT EXISTS accounts_due ON accounts (key_status, next_poll_at);
+CREATE INDEX IF NOT EXISTS destinations_form ON destinations (account_id, form_id);
+CREATE INDEX IF NOT EXISTS deliveries_dest ON deliveries (destination_id, submission_id);

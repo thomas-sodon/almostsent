@@ -2,7 +2,7 @@
 // Builds each event from Tally data at send time and signs webhook bodies.
 
 import { b64url } from "./crypto";
-import type { Fetch, TallyQuestion, TallySubmission } from "./tally";
+import type { Fetch, TallyQuestion, TallyResponse, TallySubmission } from "./tally";
 
 export type Kind = "webhook" | "slack" | "discord";
 export const KINDS: Kind[] = ["webhook", "slack", "discord"];
@@ -65,7 +65,7 @@ export function checkUrl(kind: Kind, raw: string): string | null {
   if (u.protocol !== "https:") return "The address must start with https://";
   if (u.username || u.password) return "Leave the user name and password out of the address.";
   if (u.port && u.port !== "443") return "Use the standard https port.";
-  const host = u.hostname.toLowerCase();
+  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
   if (kind === "slack") {
     return host === "hooks.slack.com" && u.pathname.startsWith("/services/")
       ? null
@@ -80,7 +80,9 @@ export function checkUrl(kind: Kind, raw: string): string | null {
   return null;
 }
 
-function isPrivateHost(host: string): boolean {
+function isPrivateHost(rawHost: string): boolean {
+  // "localhost." is the same host as "localhost".
+  const host = rawHost.replace(/\.+$/, "");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;
   if (!host.includes(".")) return true;
   // IP literals: refuse all of them. A real webhook has a name.
@@ -89,29 +91,36 @@ function isPrivateHost(host: string): boolean {
   return false;
 }
 
+export function hasAnswer(r: { answer?: unknown }): boolean {
+  const a = r.answer;
+  return a !== null && a !== undefined && a !== "" && !(Array.isArray(a) && a.length === 0);
+}
+
 /** Turns Tally's questions and answers into a field list like Tally's own webhook. */
 export function fieldsOf(questions: TallyQuestion[], s: TallySubmission): { fields: Field[]; answered: number } {
-  const byQuestion = new Map((s.responses ?? []).map((r) => [r.questionId, r]));
+  // A question can have more than one response row (for example, multi-part questions); keep them all.
+  const byQuestion = new Map<string, TallyResponse[]>();
+  for (const r of s.responses ?? []) {
+    if (!hasAnswer(r)) continue;
+    byQuestion.set(r.questionId, [...(byQuestion.get(r.questionId) ?? []), r]);
+  }
+  const field = (key: string, label: string, type: string, rs: TallyResponse[] | undefined): Field => {
+    if (!rs?.length) return { key, label, type, value: null };
+    const f: Field = { key, label, type, value: rs.length === 1 ? rs[0]!.answer : rs.map((r) => r.answer) };
+    const formatted = rs.map((r) => r.formattedAnswer).filter(Boolean);
+    if (formatted.length) f.formattedValue = formatted.join(", ");
+    return f;
+  };
   const fields: Field[] = [];
-  let answered = 0;
   const seen = new Set<string>();
   for (const q of questions) {
     if (q.isDeleted) continue;
     seen.add(q.id);
-    const r = byQuestion.get(q.id);
-    const has = r !== undefined && r.answer !== null && r.answer !== undefined && r.answer !== "";
-    if (has) answered++;
-    const f: Field = { key: `question_${q.id}`, label: q.title ?? "", type: q.type ?? "", value: has ? r!.answer : null };
-    if (has && r!.formattedAnswer) f.formattedValue = r!.formattedAnswer;
-    fields.push(f);
+    fields.push(field(`question_${q.id}`, q.title ?? "", q.type ?? "", byQuestion.get(q.id)));
   }
   // Answers to questions the list didn't include (for example, since deleted) still go out.
-  for (const r of s.responses ?? []) {
-    if (seen.has(r.questionId) || r.answer === null || r.answer === undefined) continue;
-    answered++;
-    fields.push({ key: `question_${r.questionId}`, label: "", type: "", value: r.answer, ...(r.formattedAnswer ? { formattedValue: r.formattedAnswer } : {}) });
-  }
-  return { fields, answered };
+  for (const [qid, rs] of byQuestion) if (!seen.has(qid)) fields.push(field(`question_${qid}`, "", "", rs));
+  return { fields, answered: [...byQuestion.keys()].length };
 }
 
 function isoOrNull(ms: number | null): string | null {
@@ -180,23 +189,34 @@ function clip(s: string, n: number): string {
   return s.length > n ? s.slice(0, n - 1) + "…" : s;
 }
 
-/** A short plain-text summary for chat apps. */
-export function chatText(e: RelayEvent): string {
+/** One line of respondent text: no line breaks, so an answer can't fake a line of its own. */
+function oneLine(s: string): string {
+  return s.replace(/[\r\n\u2028\u2029]+/g, " ").replace(/\s{2,}/g, " ").trim();
+}
+
+/** Discord markdown in respondent text is shown as typed, not rendered (no masked links). */
+function discordEscape(s: string): string {
+  return s.replace(/([\\*_~`|>#\[\]()<:-])/g, "\\$1");
+}
+
+/** A short plain-text summary for chat apps. Respondent text goes through `esc`. */
+export function chatText(e: RelayEvent, esc: (s: string) => string = (s) => s): string {
   if (e.eventType === "PARTIAL_COMPLETED") {
-    return `✅ Someone who left "${e.data.formName}" earlier came back and submitted it.`;
+    return `✅ Someone who left "${esc(oneLine(e.data.formName))}" earlier came back and submitted it.`;
   }
   const d = e.data;
   const head =
     e.eventType === "TEST"
-      ? `🧪 Test from AlmostSent for "${d.formName}". This is what an unfinished response will look like.`
-      : `✋ Someone stopped partway through "${d.formName}" (${d.answeredCount} of ${d.questionCount} questions answered).`;
+      ? `🧪 Test from AlmostSent for "${esc(oneLine(d.formName))}". This is what an unfinished response will look like.`
+      : `✋ Someone stopped partway through "${esc(oneLine(d.formName))}" (${d.answeredCount} of ${d.questionCount} questions answered).`;
+  // The real Tally link goes before the answers, so a respondent can't fake it below them.
+  const link = d.submissionPreviewUrl ? [`View in Tally: ${d.submissionPreviewUrl}`] : [];
   const lines = d.fields
     .filter((f) => f.value !== null)
     .slice(0, 15)
-    .map((f) => `• ${clip(f.label || f.key, 80)}: ${clip(valueText(f), 300)}`);
+    .map((f) => `• ${esc(clip(oneLine(f.label || f.key), 80))}: ${esc(clip(oneLine(valueText(f)), 300))}`);
   const more = d.fields.filter((f) => f.value !== null).length > 15 ? ["• …"] : [];
-  const link = d.submissionPreviewUrl ? [`View in Tally: ${d.submissionPreviewUrl}`] : [];
-  return [head, ...lines, ...more, ...link].join("\n");
+  return [head, ...link, ...lines, ...more].join("\n");
 }
 
 function slackEscape(s: string): string {
@@ -232,10 +252,10 @@ export async function send(fetchFn: Fetch, kind: Kind, url: string, secret: stri
     body = JSON.stringify(e);
     if (secret) headers[SIGNATURE_HEADER] = await hmacBase64(secret, body);
   } else if (kind === "slack") {
-    body = JSON.stringify({ text: slackEscape(clip(chatText(e), 3500)) });
+    body = JSON.stringify({ text: clip(chatText(e, slackEscape), 3500) });
   } else {
     // allowed_mentions: none, so an answer like "@everyone" can't ping the whole server.
-    body = JSON.stringify({ content: clip(chatText(e), 1990), allowed_mentions: { parse: [] } });
+    body = JSON.stringify({ content: clip(chatText(e, discordEscape), 1990), allowed_mentions: { parse: [] } });
   }
   let res: Response;
   try {

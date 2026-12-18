@@ -5,9 +5,10 @@ compatibility_date = "2026-12-01"
 # The hosted copy lives at almostsent.thomassodon.com. Running your own? Change or remove this.
 routes = [{ pattern = "almostsent.thomassodon.com", custom_domain = true }]
 
-# Every minute: check accounts that are due (each one every 5 minutes) and send what's ready.
+# Every minute: check accounts that are due (each about every 5 minutes) and send what's ready.
+# Once a day: delete old ids and delivery records (src/worker.ts PURGE_CRON).
 [triggers]
-crons = ["* * * * *"]
+crons = ["* * * * *", "17 4 * * *"]
 
 [[d1_databases]]
 binding = "DB"
@@ -19,6 +20,8 @@ database_id = "REPLACE_WITH_DATABASE_ID"
 # Public base URL of the app, no trailing slash. For local work, .dev.vars sets
 # BASE_URL=http://localhost:8787, which overrides this.
 BASE_URL = "https://almostsent.thomassodon.com"
+# "paid" on Workers Paid lets each cron run do much more. Leave unset on Workers Free.
+# WORKERS_PLAN = "paid"
 
 # Secrets (set with `wrangler secret put NAME`, or in .dev.vars locally):
 #   TOKEN_KEY       32 random bytes, base64 (encrypts stored keys and addresses)

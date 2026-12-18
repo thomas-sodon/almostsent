@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { handle, type Deps } from "../src/app";
 import { decrypt } from "../src/crypto";
 import type { Env } from "../src/db";
-import { runAll } from "../src/relay";
+import { budgetFor, runAll, type Budget } from "../src/relay";
 import { FakeNet, FakeTally, GOOD_KEY, KEY, testDb, testEnv } from "./support";
 
 export const BASE = "https://almostsent.example";
@@ -65,8 +65,12 @@ export class Harness {
     expect((await this.post("/dashboard/forms/formA/destinations", { kind: "webhook", url })).status).toBe(303);
   }
 
+  /** The budget of the last run, to check it stayed within Cloudflare's limits. */
+  lastBudget: Budget | null = null;
+
   run(): Promise<void> {
-    return runAll(this.env, this.net.fetch, this.now);
+    this.lastBudget = budgetFor(this.env);
+    return runAll(this.env, this.net.fetch, () => this.now, this.lastBudget);
   }
 
   /** Advance the clock and run the cron every minute on the way. */

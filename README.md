@@ -2,7 +2,7 @@
 
 Send the answers from people who start your Tally form but never submit it to your webhook, a Slack channel or a Discord channel.
 
-Tally Pro can save partial submissions, but it doesn't send them to integrations, webhooks or email. AlmostSent reads them through Tally's API. Once someone has stopped answering for a while (30 minutes by default), it sends what they typed, once. If they come back and submit later, a short "completed" event follows.
+Tally Pro can save partial submissions, but it doesn't send them to integrations, webhooks or email. AlmostSent reads them through Tally's API. Once someone has stopped answering for a while (30 minutes by default), it sends what they typed, once per response. If Tally then shows that they came back and submitted, a short "completed" event follows.
 
 Hosted copy: https://almostsent.thomassodon.com. It's free, and it's the same code as this repository. AlmostSent is an independent project. It isn't made by or affiliated with Tally.
 
@@ -12,7 +12,7 @@ Hosted copy: https://almostsent.thomassodon.com. It's free, and it's the same co
 2. Make a Tally API key (Settings, then API keys) and paste it into AlmostSent.
 3. Pick a form, a wait time (10 minutes to 1 day) and one or more destinations.
 
-Every 5 minutes, a scheduled Worker lists each enabled form's partial submissions (`GET /forms/{id}/submissions?filter=partial`). A partial is sent when its last answer is older than the wait time and newer than the moment you turned the form on. Each one is sent once. When a sent partial leaves the list, AlmostSent checks whether it was completed and sends `PARTIAL_COMPLETED` if so.
+About every 5 minutes, a scheduled Worker lists each enabled form's partial submissions (`GET /forms/{id}/submissions?filter=partial`). A partial is sent when its last answer is older than the wait time and newer than the moment you turned the form on. Each one is queued once. When a sent partial leaves the list, AlmostSent checks whether it was completed and sends `PARTIAL_COMPLETED` if so.
 
 AlmostSent only reads from Tally. It never creates, changes or deletes anything there.
 
@@ -21,9 +21,11 @@ AlmostSent only reads from Tally. It never creates, changes or deletes anything 
 - Your Tally user id, name, email and plan, and the API key (AES-GCM encrypted).
 - Your settings, and destination addresses and signing secrets (encrypted).
 - For each partial: the submission id, respondent id, and when it was seen, sent and completed.
-- Delivery history (time, destination, result). Deleted after 30 days.
+- Delivery history (time, destination, result).
 
-**Answers are never stored.** They're fetched from Tally when an event is sent and passed straight to the destination. "Disconnect" deletes everything at once.
+Delivery history and ids are deleted 30 days after they were last needed. A sent partial that's still unfinished in Tally is kept while Tally keeps listing it, so it isn't sent twice.
+
+**Answers are never stored.** They're fetched from Tally when an event is sent and passed straight to the destination. "Disconnect" deletes everything from the live database at once; Cloudflare's D1 Time Travel keeps restore points for up to 30 days.
 
 ## The webhook payload
 
@@ -69,7 +71,9 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 function verify(rawBody, header, secret) {
   const expected = createHmac("sha256", secret).update(rawBody).digest("base64");
-  return header && expected.length === header.length && timingSafeEqual(Buffer.from(expected), Buffer.from(header));
+  const a = Buffer.from(expected);
+  const b = Buffer.from(header ?? "");
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 ```
 
@@ -87,7 +91,7 @@ function doPost(e) {
   if (event.eventType !== "PARTIAL_RESPONSE") return ContentService.createTextOutput("ok");
   const d = event.data;
   const answers = d.fields.filter((f) => f.value !== null).map((f) => `${f.label}: ${f.formattedValue ?? JSON.stringify(f.value)}`);
-  SpreadsheetApp.getActiveSheet().appendRow([d.lastAnsweredAt, d.formName, d.answeredCount + "/" + d.questionCount, answers.join("\n"), d.submissionPreviewUrl]);
+  SpreadsheetApp.getActiveSheet().appendRow([d.lastAnsweredAt, d.formName, d.answeredCount + " of " + d.questionCount, answers.join("\n"), d.submissionPreviewUrl]);
   return ContentService.createTextOutput("ok");
 }
 ```
@@ -97,15 +101,17 @@ Apps Script runs `doPost` and then answers with a redirect. AlmostSent counts th
 ## Limits
 
 - Needs Tally Pro: only Pro forms save partial submissions.
-- Checks every 5 minutes, so events arrive a few minutes after the wait time.
+- Checks about every 5 minutes, so events arrive a few minutes after the wait time.
 - Tally doesn't save signatures in partial submissions.
-- For forms with more than 2,000 partial submissions, only the newest 2,000 are checked.
+- For forms with more than 2,000 partial submissions, only the first 2,000 Tally lists are checked, and `PARTIAL_COMPLETED` pauses for that form.
 - It doesn't email respondents. Point a webhook at your email tool for "come back and finish" reminders.
 - A Tally API key can't be limited to reading: it carries all of its user's permissions. If that's a concern, run your own copy.
 
 ## Running your own copy
 
-You need a Cloudflare account (the free plan is enough) and Node.js 22 or later.
+You need a Cloudflare account and Node.js 22.13 or later.
+
+**Free or Paid?** Each cron run is one Worker invocation. On Workers Free an invocation gets 50 subrequests, 50 D1 queries and 10 ms of CPU, so AlmostSent sizes every run to fit (45 fetches and 45 queries) and spreads larger backlogs over the following minutes. That's fine for a few forms with light traffic. For more, or if runs hit the CPU limit, use Workers Paid and set `WORKERS_PLAN = "paid"` in `wrangler.toml`.
 
 ```sh
 git clone https://github.com/thomas-sodon/almostsent && cd almostsent

@@ -92,10 +92,25 @@ export class FakeTally {
   subs: Record<string, FakeSub[]> = { formA: [], formB: [] };
   keys = new Set([GOOD_KEY]);
   completeInPlace = true;
+  /** Leave out every timestamp, in case Tally's partials carry none. */
+  noTimes = false;
   /** Answer the next N requests with this status. */
   failWith: { status: number; count: number } | null = null;
   calls: string[] = [];
   private seq = 0;
+
+  addForm(id: string): void {
+    this.forms.push({ id, name: `Form ${id}`, status: "PUBLISHED", settings: { hasPartialSubmissions: true } });
+    this.questions[id] = [{ id: "x1", type: "INPUT_TEXT", title: "Name" }];
+    this.subs[id] = [];
+  }
+
+  /** A submission that was finished straight away (no partial stage), by a given respondent. */
+  completedBy(formId: string, respondentId: string, at: number): string {
+    const s: FakeSub = { id: `done${++this.seq}`, respondentId, isCompleted: true, submittedAt: new Date(at).toISOString(), answers: { q1: { answer: "x", at } } };
+    this.subs[formId]!.push(s);
+    return s.id;
+  }
 
   /** Someone answers questions without submitting. Returns the submission id. */
   answer(formId: string, at: number, answers: Record<string, unknown>, subId?: string): string {
@@ -134,7 +149,7 @@ export class FakeTally {
       formId,
       respondentId: s.respondentId,
       isCompleted: s.isCompleted,
-      submittedAt: s.submittedAt ?? (times.length ? new Date(Math.min(...times)).toISOString() : null),
+      submittedAt: this.noTimes && !s.isCompleted ? null : (s.submittedAt ?? (times.length ? new Date(Math.min(...times)).toISOString() : null)),
       previewUrl: `https://tally.so/forms/${formId}/submissions/${s.id}/preview`,
       responses: Object.entries(s.answers).map(([q, a]) => ({
         id: `r-${s.id}-${q}`,
@@ -142,8 +157,7 @@ export class FakeTally {
         respondentId: s.respondentId,
         submissionId: s.isCompleted ? s.id : null,
         answer: a.answer,
-        createdAt: new Date(a.at).toISOString(),
-        updatedAt: new Date(a.at).toISOString(),
+        ...(this.noTimes ? {} : { createdAt: new Date(a.at).toISOString(), updatedAt: new Date(a.at).toISOString() }),
       })),
     };
   }

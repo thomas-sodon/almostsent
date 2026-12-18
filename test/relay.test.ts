@@ -96,13 +96,11 @@ describe("sending unfinished responses", () => {
     t.net.status.delete("hooks.example.com");
     t.tally.complete("formA", sid, t.now);
     await t.advance(10);
-    // The retry is dropped (they finished), and a completed event goes out instead.
+    // The retry is dropped (they finished). No "completed" event either: this destination never got the partial.
     expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+    expect(events("PARTIAL_COMPLETED")).toHaveLength(0);
     const statuses = t.rows<{ event_type: string; status: string }>("SELECT event_type, status FROM deliveries ORDER BY created_at");
-    expect(statuses).toEqual([
-      { event_type: "PARTIAL_RESPONSE", status: "dropped" },
-      { event_type: "PARTIAL_COMPLETED", status: "sent" },
-    ]);
+    expect(statuses).toEqual([{ event_type: "PARTIAL_RESPONSE", status: "dropped" }]);
   });
 
   it("forwards each partial to every destination of the form", async () => {
@@ -239,8 +237,8 @@ describe("failures", () => {
     const before = t.tally.calls.length;
     t.now += 5 * MIN;
     await t.run();
-    expect(t.tally.calls.length - before).toBeLessThanOrEqual(LIMITS.callsPerRun);
-    expect(t.rows<{ last_error: string }>("SELECT last_error FROM forms")[0]!.last_error).toContain("more than 2000");
+    expect(t.tally.calls.length - before).toBeLessThanOrEqual(LIMITS.pollCalls + LIMITS.sendCalls);
+    expect(t.rows<{ last_error: string }>("SELECT last_error FROM forms")[0]!.last_error).toContain("more than 2,000");
   });
 });
 
@@ -261,5 +259,148 @@ describe("housekeeping", () => {
     const dump = JSON.stringify(t.raw.prepare("SELECT * FROM partials").all()) + JSON.stringify(t.raw.prepare("SELECT * FROM deliveries").all());
     expect(dump).not.toContain("Very Secret");
     expect(dump).not.toContain("secret@example.com");
+  });
+});
+
+describe("fixes from review", () => {
+  it("still sends when polling uses up its share of Tally calls", async () => {
+    await t.connect();
+    for (let i = 0; i < 30; i++) {
+      const id = `f${String(i).padStart(2, "0")}`;
+      t.tally.addForm(id);
+      expect((await t.post(`/dashboard/forms/${id}/settings`, { enabled: "1", idle_minutes: "10" })).status).toBe(303);
+      await t.post(`/dashboard/forms/${id}/destinations`, { kind: "webhook", url: "https://hooks.example.com/x" });
+    }
+    t.tally.answer("f29", t.now, { x1: "Late form" });
+    await t.advance(40);
+    expect(events("PARTIAL_RESPONSE").map((e) => e.data.formId)).toEqual(["f29"]);
+  });
+
+  it("never goes over the Workers Free per-run limits", async () => {
+    await t.connect();
+    for (let i = 0; i < 12; i++) {
+      const id = `g${String(i).padStart(2, "0")}`;
+      t.tally.addForm(id);
+      expect((await t.post(`/dashboard/forms/${id}/settings`, { enabled: "1", idle_minutes: "10" })).status).toBe(303);
+      for (const h of ["a", "b", "c"]) await t.post(`/dashboard/forms/${id}/destinations`, { kind: "webhook", url: `https://${h}.example.com/x` });
+      for (let j = 0; j < 4; j++) t.tally.answer(id, t.now, { x1: `p${j}` });
+    }
+    let max = { fetches: 0, queries: 0 };
+    for (let m = 0; m < 60; m++) {
+      t.now += MIN;
+      await t.run();
+      const b = t.lastBudget!;
+      max = { fetches: Math.max(max.fetches, b.fetches), queries: Math.max(max.queries, b.queries) };
+    }
+    expect(max.fetches).toBeLessThanOrEqual(45);
+    expect(max.queries).toBeLessThanOrEqual(45);
+    // Everything still got through, a bit at a time: 12 forms x 4 partials x 3 destinations.
+    expect(t.net.received.filter((r) => !r.url.includes("tally.so")).length).toBe(144);
+  });
+
+  it("doesn't take an older submission by the same person as a completion", async () => {
+    t.tally.completeInPlace = false;
+    await t.setup(10);
+    const sid = t.tally.answer("formA", t.now, { q1: "Again" });
+    const respondent = t.tally.subs.formA!.find((s) => s.id === sid)!.respondentId;
+    t.tally.completedBy("formA", respondent, t.now - 24 * 60 * MIN);
+    await t.advance(20);
+    expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+    t.tally.remove("formA", sid);
+    await t.advance(10);
+    expect(events("PARTIAL_COMPLETED")).toHaveLength(0);
+  });
+
+  it("doesn't send the gap in a burst when a form gets a destination again", async () => {
+    await t.setup(10);
+    const id = t.rows<{ id: string }>("SELECT id FROM destinations")[0]!.id;
+    await t.post("/dashboard/destinations/delete", { id });
+    t.tally.answer("formA", t.now, { q1: "During the gap" });
+    await t.advance(90);
+    await purgeOld(t.env, t.now + 61 * 24 * 60 * MIN);
+    await t.post("/dashboard/forms/formA/destinations", { kind: "webhook", url: "https://hooks.example.com/tally" });
+    await t.advance(30);
+    expect(events()).toHaveLength(0);
+  });
+
+  it("doesn't send a partial twice after its record is purged, if Tally keeps listing it", async () => {
+    await t.setup(10);
+    t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(20);
+    expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+    // Weeks of polling keep last_seen_at fresh, so the purge keeps the row.
+    for (let d = 0; d < 40; d++) {
+      t.now += 13 * 60 * MIN;
+      await t.run();
+      t.now += 5 * MIN;
+      await t.run();
+      await purgeOld(t.env, t.now);
+    }
+    expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+  });
+
+  it("retries a delivery whose response Tally won't return, without blocking the others", async () => {
+    await t.setup(10);
+    const bad = t.tally.answer("formA", t.now, { q1: "Bad" });
+    t.tally.answer("formA", t.now + 1000, { q1: "Good" });
+    await t.advance(10);
+    const realFetch = t.tally.fetch;
+    t.tally.fetch = async (input, init) =>
+      input.endsWith(`/submissions/${bad}`) ? new Response("{}", { status: 500 }) : realFetch(input, init);
+    await t.advance(10);
+    expect(events("PARTIAL_RESPONSE").map((e) => e.data.fields[0].value)).toEqual(["Good"]);
+    const row = t.rows<{ status: string; attempts: number }>("SELECT status, attempts FROM deliveries WHERE submission_id = ?", bad)[0]!;
+    expect(row.status).toBe("pending");
+    expect(row.attempts).toBeGreaterThanOrEqual(1);
+    await t.advance(3 * 24 * 60);
+    expect(t.rows("SELECT status FROM deliveries WHERE submission_id = ?", bad)).toEqual([{ status: "failed" }]);
+  });
+
+  it("drops queued deliveries when the form is turned off", async () => {
+    t.net.status.set("hooks.example.com", 500);
+    await t.setup(10);
+    t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(15);
+    await t.post("/dashboard/forms/formA/settings", { idle_minutes: "10" });
+    t.net.status.delete("hooks.example.com");
+    await t.advance(60);
+    expect(events()).toHaveLength(1);
+    expect(t.rows("SELECT status FROM deliveries")).toEqual([{ status: "dropped" }]);
+  });
+
+  it("still sends when Tally's partials carry no timestamps", async () => {
+    t.tally.noTimes = true;
+    await t.setup(30);
+    t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(20);
+    expect(events()).toHaveLength(0);
+    await t.advance(20);
+    expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+  });
+
+  it("checks the key before giving up on a 401 for one form", async () => {
+    await t.setup(10);
+    t.tally.failWith = { status: 401, count: 1 };
+    await t.advance(6);
+    expect(t.rows("SELECT key_status FROM accounts")).toEqual([{ key_status: "ok" }]);
+  });
+
+  it("skips partials with only empty answers", async () => {
+    await t.setup(10);
+    t.tally.answer("formA", t.now, { q1: "" });
+    await t.advance(30);
+    expect(events()).toHaveLength(0);
+  });
+
+  it("brings back an unsent partial it had marked gone, if Tally lists it again", async () => {
+    await t.setup(30);
+    const sid = t.tally.answer("formA", t.now, { q1: "Flicker" });
+    await t.advance(6);
+    const saved = t.tally.subs.formA!.splice(0, 1);
+    await t.advance(6);
+    expect(t.rows("SELECT gone_at IS NOT NULL AS g FROM partials")).toEqual([{ g: 1 }]);
+    t.tally.subs.formA!.push(...saved);
+    await t.advance(40);
+    expect(events("PARTIAL_RESPONSE").map((e) => e.data.submissionId)).toEqual([sid]);
   });
 });

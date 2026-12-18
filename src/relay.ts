@@ -1,100 +1,209 @@
 // The background job: find unfinished Tally responses that have gone quiet, and send them on.
 //
-// Every minute the cron picks accounts that are due (each is polled every 5 minutes),
+// Every minute the cron picks accounts that are due (each is polled about every 5 minutes),
 // lists each enabled form's partial submissions, and queues one delivery per destination
 // for each partial that has had no new answer for the form's idle time. Each partial is
-// sent once. If a partial we sent later turns into a finished submission, a short
+// queued once. If a partial we sent later turns into a finished submission, a short
 // "completed" event follows. Answers are fetched from Tally when a delivery is sent and
 // never stored.
+//
+// One cron run is one Worker invocation, and Cloudflare caps what an invocation may do
+// (on Workers Free: 50 subrequests and 50 D1 queries). Every fetch and query goes through
+// a Budget, and work is only started when the budget can finish it, so a run never stops
+// halfway through a step.
 
 import { decrypt, randomId } from "./crypto";
-import { listDestinations, type AccountRow, type DeliveryRow, type DestinationRow, type Env, type FormRow, type PartialRow } from "./db";
-import { firstActivity, partialEvent, send, type CompletedEvent, type Kind, type RelayEvent } from "./destinations";
+import type { AccountRow, DeliveryRow, DestinationRow, Env, FormRow, PartialRow } from "./db";
+import { firstActivity, hasAnswer, partialEvent, send, type CompletedEvent, type Kind, type RelayEvent } from "./destinations";
 import { lastActivity, respondentOf, Tally, TallyError, type Fetch, type TallyQuestion, type TallySubmission } from "./tally";
 
 const MIN = 60_000;
 export const POLL_MS = 5 * MIN;
 export const LIMITS = {
-  /** Tally allows 100 requests a minute per key; one run of ours stays well under half. */
-  callsPerRun: 40,
+  /** Tally allows 100 requests a minute per key. Per account and run: */
+  pollCalls: 25,
+  sendCalls: 15,
   partialPages: 4,
   pageSize: 500,
   accountsPerRun: 25,
-  deliveriesPerRun: 50,
   maxAttempts: 6,
+  /** Longer than any run can last, so a lock never expires while its run is still going. */
+  lockMs: 16 * MIN,
+  /** A delivery claimed but never finished becomes due again after this. */
+  leaseMs: 20 * MIN,
+};
+/** Per-invocation limits, a little under Cloudflare's. */
+export const PLAN_LIMITS = {
+  free: { fetches: 45, queries: 45 },
+  paid: { fetches: 900, queries: 900 },
 };
 /** Waits before each retry of a failed delivery. */
 export const RETRY_MS = [5 * MIN, 30 * MIN, 60 * MIN, 6 * 60 * MIN, 24 * 60 * MIN];
+/** Queries always kept back so an account's run can record how it ended. */
+const RESERVE_Q = 2;
 
-class OutOfBudget extends Error {}
+export class OutOfBudget extends Error {}
 
-function guard(tally: Tally): void {
-  if (tally.calls >= LIMITS.callsPerRun) throw new OutOfBudget();
-}
-
-export async function runAll(env: Env, fetchFn: Fetch, now: number): Promise<void> {
-  const due = (
-    await env.DB.prepare(
-      "SELECT * FROM accounts WHERE key_status = 'ok' AND next_poll_at <= ? AND poll_lock_until < ? ORDER BY next_poll_at LIMIT ?",
-    )
-      .bind(now, now, LIMITS.accountsPerRun)
-      .all<AccountRow>()
-  ).results;
-  for (const acct of due) {
-    // Claim it, so two overlapping runs never poll the same account at once.
-    const claimed = await env.DB.prepare(
-      "UPDATE accounts SET poll_lock_until = ?, next_poll_at = ? WHERE id = ? AND poll_lock_until < ? AND key_status = 'ok'",
-    )
-      .bind(now + 4 * MIN, now + POLL_MS, acct.id, now)
-      .run();
-    if (claimed.meta.changes !== 1) continue;
-    await runAccount(env, acct, fetchFn, now);
+export class Budget {
+  fetches = 0;
+  queries = 0;
+  constructor(
+    readonly maxFetches: number,
+    readonly maxQueries: number,
+  ) {}
+  has(fetches: number, queries: number): boolean {
+    return this.fetches + fetches <= this.maxFetches && this.queries + queries + RESERVE_Q <= this.maxQueries;
+  }
+  need(fetches: number, queries: number): void {
+    if (!this.has(fetches, queries)) throw new OutOfBudget();
   }
 }
 
-export async function runAccount(env: Env, acct: AccountRow, fetchFn: Fetch, now: number): Promise<void> {
+export function budgetFor(env: Env): Budget {
+  const l = env.WORKERS_PLAN === "paid" ? PLAN_LIMITS.paid : PLAN_LIMITS.free;
+  return new Budget(l.fetches, l.queries);
+}
+
+/** A D1 database that counts queries against the budget. A batch is one query. */
+export function countingDb(db: D1Database, budget: Budget): D1Database {
+  const wrap = (stmt: D1PreparedStatement): D1PreparedStatement =>
+    new Proxy(stmt, {
+      get(target, prop) {
+        if (prop === "bind") return (...v: unknown[]) => wrap(target.bind(...v));
+        if (prop === "first" || prop === "all" || prop === "run" || prop === "raw") {
+          return (...a: unknown[]) => {
+            budget.queries++;
+            return (target as unknown as Record<string, (...x: unknown[]) => unknown>)[prop]!(...a);
+          };
+        }
+        if (prop === "__inner") return target;
+        return Reflect.get(target, prop);
+      },
+    });
+  return new Proxy(db, {
+    get(target, prop) {
+      if (prop === "prepare") return (sql: string) => wrap(target.prepare(sql));
+      if (prop === "batch") {
+        return (stmts: D1PreparedStatement[]) => {
+          budget.queries++;
+          return target.batch(stmts.map((s) => (s as unknown as { __inner?: D1PreparedStatement }).__inner ?? s));
+        };
+      }
+      return Reflect.get(target, prop);
+    },
+  });
+}
+
+function countingFetch(fetchFn: Fetch, budget: Budget): Fetch {
+  return (input, init) => {
+    budget.fetches++;
+    return fetchFn(input, init);
+  };
+}
+
+interface Run {
+  env: Env;
+  budget: Budget;
+  fetch: Fetch;
+  clock: () => number;
+}
+
+export async function runAll(rawEnv: Env, fetchFn: Fetch, clock: () => number, budget = budgetFor(rawEnv)): Promise<void> {
+  const env = { ...rawEnv, DB: countingDb(rawEnv.DB, budget) };
+  const run: Run = { env, budget, fetch: countingFetch(fetchFn, budget), clock };
+  const now = clock();
+  // Accounts with something to do: a poll that's due (on a form that's on, with somewhere to
+  // send), or a delivery that's due. Deliveries go out every minute; polls every 5 minutes.
+  const due = (
+    await env.DB.prepare(
+      `SELECT a.* FROM accounts a
+       WHERE a.key_status = 'ok' AND a.poll_lock_until < ?
+         AND ((a.next_poll_at <= ? AND EXISTS (SELECT 1 FROM forms f JOIN destinations d ON d.account_id = f.account_id AND d.form_id = f.form_id
+                                               WHERE f.account_id = a.id AND f.enabled = 1))
+              OR EXISTS (SELECT 1 FROM deliveries v WHERE v.account_id = a.id AND v.status IN ('pending','sending') AND v.next_attempt_at <= ?))
+       ORDER BY MIN(a.next_poll_at, COALESCE((SELECT MIN(next_attempt_at) FROM deliveries v
+                                               WHERE v.account_id = a.id AND v.status IN ('pending','sending')), a.next_poll_at))
+       LIMIT ?`,
+    )
+      .bind(now, now, now, LIMITS.accountsPerRun)
+      .all<AccountRow>()
+  ).results;
+  for (const acct of due) {
+    // Room to claim, look around, send at least one thing and record the result.
+    if (!budget.has(3, 10)) break;
+    const t = clock();
+    const lock = t + LIMITS.lockMs;
+    // Claim it, so two overlapping runs never work on the same account at once.
+    const pollNow = acct.next_poll_at <= t;
+    const claimed = await env.DB.prepare(
+      "UPDATE accounts SET poll_lock_until = ?, next_poll_at = ? WHERE id = ? AND poll_lock_until < ? AND key_status = 'ok'",
+    )
+      .bind(lock, pollNow ? t + POLL_MS : acct.next_poll_at, acct.id, t)
+      .run();
+    if (claimed.meta.changes !== 1) continue;
+    await runAccount(run, acct, lock, pollNow);
+  }
+}
+
+async function runAccount(run: Run, acct: AccountRow, lock: number, pollNow: boolean): Promise<void> {
+  const { env } = run;
+  const finishRun = (sql: string, ...values: unknown[]) =>
+    env.DB.prepare(`UPDATE accounts SET ${sql}, last_run_at = ?, poll_lock_until = 0 WHERE id = ? AND poll_lock_until = ?`)
+      .bind(...values, run.clock(), acct.id, lock)
+      .run();
   let key: string;
   try {
     key = await decrypt(env.TOKEN_KEY, acct.key_enc);
   } catch {
-    await env.DB.prepare("UPDATE accounts SET key_status = 'invalid', last_error = ?, poll_lock_until = 0 WHERE id = ?")
-      .bind("We couldn't read the saved key. Please connect again.", acct.id)
-      .run();
+    await finishRun("key_status = 'invalid', last_error = ?", "We couldn't read the saved key. Please connect again.");
     return;
   }
-  const tally = new Tally(key, fetchFn);
+  const tally = new Tally(key, run.fetch);
+  const sendState = { calls: 0, cache: new Map<string, Loaded | "gone">() };
+  let note: string | null = null;
   try {
-    await pollAccount(env, acct, tally, now);
-    await sendDue(env, acct, tally, fetchFn, now);
-    await env.DB.prepare("UPDATE accounts SET last_run_at = ?, last_error = NULL, backoff_s = 0, poll_lock_until = 0 WHERE id = ?")
-      .bind(now, acct.id)
-      .run();
+    // Send what's already queued first, so polling can never crowd out sending.
+    await sendDue(run, acct, tally, sendState);
+    if (pollNow) {
+      const polled = await pollAccount(run, acct, tally);
+      if (!polled) note = "There was more to check than fits in one run, so some forms are checked less often.";
+      await sendDue(run, acct, tally, sendState);
+      await finishRun("last_error = ?, backoff_s = 0", note);
+    } else {
+      await finishRun("backoff_s = backoff_s");
+    }
   } catch (e) {
     if (e instanceof OutOfBudget) {
-      // Picked up again at the next poll.
-      await env.DB.prepare("UPDATE accounts SET last_run_at = ?, poll_lock_until = 0 WHERE id = ?").bind(now, acct.id).run();
+      // Picked up again at the next run; nothing was left half done.
+      await finishRun("last_error = ?", note);
     } else if (e instanceof TallyError && e.keyInvalid) {
-      await env.DB.prepare("UPDATE accounts SET key_status = 'invalid', last_error = ?, last_run_at = ?, poll_lock_until = 0 WHERE id = ?")
-        .bind(e.userMessage, now, acct.id)
-        .run();
+      // Tally has also been seen to answer 401 for a single form, so check the key itself.
+      let stillGood = false;
+      if (run.budget.has(1, 0)) {
+        try {
+          await tally.me();
+          stillGood = true;
+        } catch {
+          // Treat as invalid.
+        }
+      }
+      if (stillGood) await finishRun("last_error = ?", "Tally refused a request for one of your forms. We'll keep trying.");
+      else await finishRun("key_status = 'invalid', last_error = ?", e.userMessage);
     } else if (e instanceof TallyError && e.rateLimited) {
       const backoff = Math.min(Math.max(acct.backoff_s * 2, 300), 3600);
-      await env.DB.prepare(
-        "UPDATE accounts SET backoff_s = ?, next_poll_at = ?, last_error = ?, last_run_at = ?, poll_lock_until = 0 WHERE id = ?",
-      )
-        .bind(backoff, now + backoff * 1000, e.userMessage, now, acct.id)
-        .run();
+      await finishRun("backoff_s = ?, next_poll_at = ?, last_error = ?", backoff, run.clock() + backoff * 1000, e.userMessage);
     } else {
       const msg = e instanceof TallyError ? e.userMessage : "Something went wrong on our side. We'll try again shortly.";
       if (!(e instanceof TallyError)) console.error("run failed", acct.id, e instanceof Error ? e.message : e);
-      await env.DB.prepare("UPDATE accounts SET last_error = ?, last_run_at = ?, poll_lock_until = 0 WHERE id = ?")
-        .bind(msg, now, acct.id)
-        .run();
+      await finishRun("last_error = ?", msg);
     }
   }
 }
 
-async function pollAccount(env: Env, acct: AccountRow, tally: Tally, now: number): Promise<void> {
+/** Returns false if it ran out of room before checking every form. */
+async function pollAccount(run: Run, acct: AccountRow, tally: Tally): Promise<boolean> {
+  const { env, budget } = run;
+  budget.need(0, 1);
   const forms = (
     await env.DB.prepare(
       `SELECT f.* FROM forms f WHERE f.account_id = ? AND f.enabled = 1
@@ -104,35 +213,47 @@ async function pollAccount(env: Env, acct: AccountRow, tally: Tally, now: number
       .bind(acct.id)
       .all<FormRow>()
   ).results;
+  const start = tally.calls;
+  const pollBudget = () => LIMITS.pollCalls - (tally.calls - start);
   for (const form of forms) {
+    // A form poll takes at least one list call and a handful of queries.
+    if (pollBudget() < 1 || !budget.has(1, 6)) return false;
     try {
-      await pollForm(env, acct, form, tally, now);
+      await pollForm(run, acct, form, tally, pollBudget);
     } catch (e) {
-      if (e instanceof OutOfBudget) throw e;
+      if (e instanceof OutOfBudget) return false;
       if (e instanceof TallyError && (e.keyInvalid || e.rateLimited)) throw e;
       const msg = e instanceof TallyError ? e.userMessage : "Something went wrong reading this form.";
       if (!(e instanceof TallyError)) console.error("form poll failed", form.form_id, e instanceof Error ? e.message : e);
+      budget.need(0, 1);
       await env.DB.prepare("UPDATE forms SET last_error = ?, last_polled_at = ? WHERE account_id = ? AND form_id = ?")
-        .bind(msg, now, acct.id, form.form_id)
+        .bind(msg, run.clock(), acct.id, form.form_id)
         .run();
     }
   }
+  return true;
 }
 
-export async function pollForm(env: Env, acct: AccountRow, form: FormRow, tally: Tally, now: number): Promise<void> {
+export async function pollForm(run: Run, acct: AccountRow, form: FormRow, tally: Tally, callsLeft: () => number): Promise<void> {
+  const { env, budget } = run;
+  const now = run.clock();
   const subs: TallySubmission[] = [];
   let complete = false;
   for (let page = 1; page <= LIMITS.partialPages; page++) {
-    guard(tally);
+    if (callsLeft() < 1) throw new OutOfBudget();
+    budget.need(1, 4);
     const body = await tally.submissions(form.form_id, "partial", page, LIMITS.pageSize);
     const items = body.submissions ?? [];
     subs.push(...items);
-    if (!body.hasMore || items.length === 0) {
+    // A full page with no hasMore might still have more behind it.
+    const more = body.hasMore ?? items.length >= LIMITS.pageSize;
+    if (!more || items.length === 0) {
       complete = true;
       break;
     }
   }
 
+  budget.need(0, 3);
   const tracked = new Map(
     (
       await env.DB.prepare("SELECT * FROM partials WHERE account_id = ? AND form_id = ?")
@@ -140,135 +261,164 @@ export async function pollForm(env: Env, acct: AccountRow, form: FormRow, tally:
         .all<PartialRow>()
     ).results.map((p) => [p.submission_id, p]),
   );
-  const destinations = await listDestinations(env, acct.id, form.form_id);
+  const destinations = (
+    await env.DB.prepare("SELECT * FROM destinations WHERE account_id = ? AND form_id = ? ORDER BY created_at")
+      .bind(acct.id, form.form_id)
+      .all<DestinationRow>()
+  ).results;
   const idleMs = form.idle_minutes * MIN;
   const seen = new Set<string>();
-  const writes: D1PreparedStatement[] = [];
+  // Each group is written in one batch, so a partial is never marked sent without its deliveries.
+  const groups: D1PreparedStatement[][] = [];
 
   for (const s of subs) {
     if (!s.id || s.isCompleted === true) continue; // a finished one is handled below, by id
-    if (!(s.responses ?? []).length) continue; // nothing answered yet
+    if (!(s.responses ?? []).some(hasAnswer)) continue; // nothing answered yet
     seen.add(s.id);
-    const activity = lastActivity(s) ?? now;
     const row = tracked.get(s.id);
+    // If Tally gives no times, the clock starts when we first saw it.
+    const activity = lastActivity(s) ?? row?.last_activity_at ?? now;
+    const group: D1PreparedStatement[] = [];
     if (!row) {
-      writes.push(
+      group.push(
         env.DB.prepare(
           `INSERT OR IGNORE INTO partials (account_id, form_id, submission_id, respondent_id, first_seen_at, last_seen_at, last_activity_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
         ).bind(acct.id, form.form_id, s.id, respondentOf(s), now, now, activity),
       );
-    } else if (activity > row.last_activity_at || now - row.last_seen_at > 12 * 60 * MIN) {
-      writes.push(
-        env.DB.prepare("UPDATE partials SET last_activity_at = MAX(last_activity_at, ?), last_seen_at = ? WHERE account_id = ? AND form_id = ? AND submission_id = ?")
-          .bind(activity, now, acct.id, form.form_id, s.id),
+    } else if (activity > row.last_activity_at || now - row.last_seen_at > 12 * 60 * MIN || (row.gone_at !== null && row.forwarded_at === null)) {
+      // Seen again: refresh it, and if we'd wrongly marked an unsent one gone, bring it back.
+      group.push(
+        env.DB.prepare(
+          `UPDATE partials SET last_activity_at = MAX(last_activity_at, ?), last_seen_at = ?,
+             gone_at = CASE WHEN forwarded_at IS NULL THEN NULL ELSE gone_at END
+           WHERE account_id = ? AND form_id = ? AND submission_id = ?`,
+        ).bind(activity, now, acct.id, form.form_id, s.id),
       );
     }
-    const alreadySent = row?.forwarded_at != null || row?.completed_at != null || row?.gone_at != null;
+    const alreadyDone = row?.forwarded_at != null || row?.completed_at != null;
     const lastActivityAt = Math.max(activity, row?.last_activity_at ?? 0);
-    if (!alreadySent && lastActivityAt >= form.enabled_at && now - lastActivityAt >= idleMs) {
-      writes.push(
+    if (!alreadyDone && lastActivityAt >= form.enabled_at && now - lastActivityAt >= idleMs) {
+      group.push(
         env.DB.prepare(
-          "UPDATE partials SET forwarded_at = ? WHERE account_id = ? AND form_id = ? AND submission_id = ? AND forwarded_at IS NULL",
+          "UPDATE partials SET forwarded_at = ?, gone_at = NULL WHERE account_id = ? AND form_id = ? AND submission_id = ? AND forwarded_at IS NULL",
         ).bind(now, acct.id, form.form_id, s.id),
       );
-      // Queued only if this run is the one that marked it sent, so overlapping runs can't double up.
-      for (const d of destinations) writes.push(queue(env, acct.id, form.form_id, d.id, s.id, null, "PARTIAL_RESPONSE", now, true));
+      // Queued only if this run is the one whose mark landed, so overlapping runs can't double up.
+      for (const d of destinations) {
+        group.push(
+          env.DB.prepare(
+            `INSERT INTO deliveries (id, account_id, form_id, destination_id, submission_id, event_type, status, attempts, next_attempt_at, created_at)
+             SELECT ?, ?, ?, ?, ?, 'PARTIAL_RESPONSE', 'pending', 0, ?, ?
+             WHERE EXISTS (SELECT 1 FROM partials WHERE account_id = ? AND form_id = ? AND submission_id = ? AND forwarded_at = ?)`,
+          ).bind(randomId(12), acct.id, form.form_id, d.id, s.id, now, now, acct.id, form.form_id, s.id, now),
+        );
+      }
     }
+    if (group.length) groups.push(group);
   }
-  if (writes.length) await batched(env, writes);
+  await writeGroups(run, groups);
 
   // Partials that dropped off the list either became finished submissions or were deleted.
   // We can only tell when we saw the whole list.
   if (complete) {
     const vanished = [...tracked.values()].filter((p) => !seen.has(p.submission_id) && p.completed_at === null && p.gone_at === null);
+    const unsent = vanished.filter((p) => p.forwarded_at === null);
+    if (unsent.length) {
+      // Finished (or deleted) before we sent it: nothing to follow up. If it shows up again, it comes back.
+      await writeGroups(
+        run,
+        unsent.map((p) => [
+          env.DB.prepare("UPDATE partials SET gone_at = ? WHERE account_id = ? AND form_id = ? AND submission_id = ?").bind(
+            now,
+            acct.id,
+            form.form_id,
+            p.submission_id,
+          ),
+        ]),
+      );
+    }
     let completedPage: TallySubmission[] | null = null;
-    for (const p of vanished) {
-      if (p.forwarded_at === null) {
-        // Finished (or deleted) before we sent it: nothing to follow up.
-        await env.DB.prepare("UPDATE partials SET gone_at = ? WHERE account_id = ? AND form_id = ? AND submission_id = ?")
-          .bind(now, acct.id, form.form_id, p.submission_id)
-          .run();
-        continue;
-      }
-      guard(tally);
+    for (const p of vanished.filter((v) => v.forwarded_at !== null)) {
+      if (callsLeft() < 2) throw new OutOfBudget();
+      budget.need(2, 2);
       let finishedId: string | null = null;
-      let gone = false;
       try {
         const one = await tally.submission(form.form_id, p.submission_id);
-        if (one.submission?.isCompleted) finishedId = one.submission.id;
-        else continue; // still unfinished; it just wasn't on this page of the list
+        if (!one.submission?.isCompleted) continue; // still unfinished; it just wasn't on this listing
+        finishedId = one.submission.id;
       } catch (e) {
         if (!(e instanceof TallyError && e.notFound)) throw e;
-        // The partial is gone. Did the same person submit a new response?
+        // The partial is gone. Did the same person submit a new response after it?
         if (p.respondent_id) {
           if (completedPage === null) {
-            guard(tally);
             completedPage = (await tally.submissions(form.form_id, "completed", 1, 100)).submissions ?? [];
           }
-          const match = completedPage.find((c) => respondentOf(c) === p.respondent_id);
+          const after = p.last_activity_at - 2 * MIN;
+          const match = completedPage
+            .filter((c) => respondentOf(c) === p.respondent_id && submittedAt(c) !== null && submittedAt(c)! >= after)
+            .sort((a, b) => submittedAt(a)! - submittedAt(b)!)[0];
           if (match) finishedId = match.id;
-          else gone = true;
-        } else gone = true;
-      }
-      if (finishedId) {
-        const changed = await env.DB.prepare(
-          `UPDATE partials SET completed_at = ?, completed_submission_id = ?
-           WHERE account_id = ? AND form_id = ? AND submission_id = ? AND completed_at IS NULL`,
-        )
-          .bind(now, finishedId, acct.id, form.form_id, p.submission_id)
-          .run();
-        if (changed.meta.changes === 1 && destinations.length) {
-          await batched(
-            env,
-            destinations.map((d) => queue(env, acct.id, form.form_id, d.id, p.submission_id, finishedId, "PARTIAL_COMPLETED", now)),
-          );
         }
-      } else if (gone) {
-        await env.DB.prepare("UPDATE partials SET gone_at = ? WHERE account_id = ? AND form_id = ? AND submission_id = ?")
-          .bind(now, acct.id, form.form_id, p.submission_id)
-          .run();
+      }
+      const where = [acct.id, form.form_id, p.submission_id] as const;
+      if (finishedId) {
+        const group = [
+          env.DB.prepare(
+            "UPDATE partials SET completed_at = ?, completed_submission_id = ? WHERE account_id = ? AND form_id = ? AND submission_id = ? AND completed_at IS NULL",
+          ).bind(now, finishedId, ...where),
+          // Only to destinations that actually got the partial, and only from the run that marked it.
+          ...destinations.map((d) =>
+            env.DB.prepare(
+              `INSERT INTO deliveries (id, account_id, form_id, destination_id, submission_id, completed_submission_id, event_type, status, attempts, next_attempt_at, created_at)
+               SELECT ?, ?, ?, ?, ?, ?, 'PARTIAL_COMPLETED', 'pending', 0, ?, ?
+               WHERE EXISTS (SELECT 1 FROM partials WHERE account_id = ? AND form_id = ? AND submission_id = ? AND completed_at = ?)
+                 AND EXISTS (SELECT 1 FROM deliveries WHERE destination_id = ? AND submission_id = ? AND event_type = 'PARTIAL_RESPONSE' AND status = 'sent')`,
+            ).bind(randomId(12), acct.id, form.form_id, d.id, p.submission_id, finishedId, now, now, ...where, now, d.id, p.submission_id),
+          ),
+        ];
+        await writeGroups(run, [group]);
+      } else {
+        await writeGroups(run, [
+          [env.DB.prepare("UPDATE partials SET gone_at = ? WHERE account_id = ? AND form_id = ? AND submission_id = ?").bind(now, ...where)],
+        ]);
       }
     }
   }
 
+  budget.need(0, 1);
   await env.DB.prepare("UPDATE forms SET last_polled_at = ?, last_error = ? WHERE account_id = ? AND form_id = ?")
     .bind(
       now,
-      complete ? null : `This form has more than ${LIMITS.partialPages * LIMITS.pageSize} unfinished responses, so only the newest are checked.`,
+      complete
+        ? null
+        : `This form has more than ${(LIMITS.partialPages * LIMITS.pageSize).toLocaleString("en-US")} unfinished responses. Only the first ${(LIMITS.partialPages * LIMITS.pageSize).toLocaleString("en-US")} Tally lists are checked, and "finished later" messages are paused for it.`,
       acct.id,
       form.form_id,
     )
     .run();
 }
 
-function queue(
-  env: Env,
-  accountId: string,
-  formId: string,
-  destinationId: string,
-  submissionId: string,
-  completedId: string | null,
-  type: "PARTIAL_RESPONSE" | "PARTIAL_COMPLETED",
-  now: number,
-  onlyIfForwardedNow = false,
-): D1PreparedStatement {
-  const values = [randomId(12), accountId, formId, destinationId, submissionId, completedId, type, now, now];
-  if (!onlyIfForwardedNow) {
-    return env.DB.prepare(
-      `INSERT INTO deliveries (id, account_id, form_id, destination_id, submission_id, completed_submission_id, event_type, status, attempts, next_attempt_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
-    ).bind(...values);
-  }
-  return env.DB.prepare(
-    `INSERT INTO deliveries (id, account_id, form_id, destination_id, submission_id, completed_submission_id, event_type, status, attempts, next_attempt_at, created_at)
-     SELECT ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?
-     WHERE EXISTS (SELECT 1 FROM partials WHERE account_id = ? AND form_id = ? AND submission_id = ? AND forwarded_at = ?)`,
-  ).bind(...values, accountId, formId, submissionId, now);
+function submittedAt(s: TallySubmission): number | null {
+  const v = s.submittedAt ?? s.createdAt;
+  const t = v ? Date.parse(v) : NaN;
+  return Number.isFinite(t) ? t : null;
 }
 
-async function batched(env: Env, stmts: D1PreparedStatement[]): Promise<void> {
-  for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+/** Writes groups of statements, up to 100 statements per batch, never splitting a group. */
+async function writeGroups(run: Run, groups: D1PreparedStatement[][]): Promise<void> {
+  let batch: D1PreparedStatement[] = [];
+  const flush = async () => {
+    if (!batch.length) return;
+    run.budget.need(0, 1);
+    await run.env.DB.batch(batch);
+    batch = [];
+  };
+  for (const g of groups) {
+    if (batch.length && batch.length + g.length > 100) await flush();
+    batch.push(...g);
+  }
+  await flush();
 }
 
 interface Loaded {
@@ -276,99 +426,116 @@ interface Loaded {
   submission: TallySubmission;
 }
 
-export async function sendDue(env: Env, acct: AccountRow, tally: Tally, fetchFn: Fetch, now: number): Promise<void> {
+async function sendDue(run: Run, acct: AccountRow, tally: Tally, state: { calls: number; cache: Map<string, Loaded | "gone"> }): Promise<void> {
+  const { env, budget } = run;
+  if (!budget.has(0, 3)) return;
+  const now = run.clock();
+  // Deliveries for forms that were turned off don't go out.
+  await env.DB.prepare(
+    `UPDATE deliveries SET status = 'dropped', last_error = 'The form was turned off before this was sent.'
+     WHERE account_id = ? AND status IN ('pending','sending')
+       AND form_id IN (SELECT form_id FROM forms WHERE account_id = ? AND enabled = 0)`,
+  )
+    .bind(acct.id, acct.id)
+    .run();
   const due = (
     await env.DB.prepare(
-      `SELECT * FROM deliveries WHERE account_id = ? AND status IN ('pending','sending') AND next_attempt_at <= ?
-       ORDER BY next_attempt_at LIMIT ?`,
+      `SELECT v.*, p.respondent_id FROM deliveries v
+       LEFT JOIN partials p ON p.account_id = v.account_id AND p.form_id = v.form_id AND p.submission_id = v.submission_id
+       WHERE v.account_id = ? AND v.status IN ('pending','sending') AND v.next_attempt_at <= ?
+       ORDER BY v.next_attempt_at, v.created_at LIMIT 50`,
     )
-      .bind(acct.id, now, LIMITS.deliveriesPerRun)
-      .all<DeliveryRow>()
+      .bind(acct.id, now)
+      .all<DeliveryRow & { respondent_id: string | null }>()
   ).results;
   if (!due.length) return;
-  const destinations = new Map((await listDestinations(env, acct.id)).map((d) => [d.id, d]));
+  if (!budget.has(0, 2)) return;
+  const destinations = new Map(
+    (await env.DB.prepare("SELECT * FROM destinations WHERE account_id = ?").bind(acct.id).all<DestinationRow>()).results.map((d) => [d.id, d]),
+  );
   const formNames = new Map(
     (await env.DB.prepare("SELECT form_id, name FROM forms WHERE account_id = ?").bind(acct.id).all<{ form_id: string; name: string }>()).results.map(
       (f) => [f.form_id, f.name],
     ),
   );
-  const cache = new Map<string, Loaded | "gone">();
 
   for (const d of due) {
-    // Claim it; a stuck "sending" row becomes due again after 10 minutes.
+    const key = `${d.form_id}/${d.submission_id}`;
+    const needsTally = d.event_type === "PARTIAL_RESPONSE" && !state.cache.has(key);
+    // Claim, maybe one Tally call, the send, and recording the result.
+    if (needsTally && state.calls >= LIMITS.sendCalls) return;
+    if (!budget.has(needsTally ? 2 : 1, 4)) return;
+    const t = run.clock();
     const claimed = await env.DB.prepare(
       "UPDATE deliveries SET status = 'sending', next_attempt_at = ? WHERE id = ? AND status IN ('pending','sending') AND next_attempt_at <= ?",
     )
-      .bind(now + 10 * MIN, d.id, now)
+      .bind(t + LIMITS.leaseMs, d.id, t)
       .run();
     if (claimed.meta.changes !== 1) continue;
-    const release = () =>
-      env.DB.prepare("UPDATE deliveries SET status = 'pending', next_attempt_at = ? WHERE id = ?").bind(now, d.id).run();
+    const retryLater = (error: string) => {
+      const last = d.attempts + 1 >= LIMITS.maxAttempts;
+      return env.DB.prepare(
+        "UPDATE deliveries SET status = ?, attempts = attempts + 1, next_attempt_at = ?, last_error = ? WHERE id = ?",
+      )
+        .bind(last ? "failed" : "pending", run.clock() + RETRY_MS[Math.min(d.attempts, RETRY_MS.length - 1)]!, error, d.id)
+        .run();
+    };
     const dest = destinations.get(d.destination_id);
     if (!dest) {
-      await finish(env, d.id, "dropped", "The destination was removed.", now);
+      await finish(run, d.id, "dropped", "The destination was removed.");
       continue;
     }
     const formName = formNames.get(d.form_id) ?? d.form_id;
     let event: RelayEvent;
     if (d.event_type === "PARTIAL_COMPLETED") {
-      const respondent = await env.DB.prepare("SELECT respondent_id FROM partials WHERE account_id = ? AND form_id = ? AND submission_id = ?")
-        .bind(acct.id, d.form_id, d.submission_id)
-        .first<{ respondent_id: string | null }>();
       event = {
         eventId: d.id,
         eventType: "PARTIAL_COMPLETED",
-        createdAt: new Date(now).toISOString(),
+        createdAt: new Date(t).toISOString(),
         data: {
           submissionId: d.submission_id,
           completedSubmissionId: d.completed_submission_id ?? d.submission_id,
-          respondentId: respondent?.respondent_id ?? null,
+          respondentId: d.respondent_id,
           formId: d.form_id,
           formName,
         },
       } satisfies CompletedEvent;
     } else {
-      const key = `${d.form_id}/${d.submission_id}`;
-      let loaded = cache.get(key);
+      let loaded = state.cache.get(key);
       if (!loaded) {
-        try {
-          guard(tally);
-        } catch (e) {
-          await release();
-          throw e;
-        }
+        state.calls++;
         try {
           const one = await tally.submission(d.form_id, d.submission_id);
           loaded = one.submission ? { questions: one.questions ?? [], submission: one.submission } : "gone";
         } catch (e) {
           if (e instanceof TallyError && e.notFound) loaded = "gone";
-          else {
-            await release();
+          else if (e instanceof TallyError && (e.keyInvalid || e.rateLimited)) {
+            // Not this delivery's fault: put it back as it was, and stop the run.
+            await env.DB.prepare("UPDATE deliveries SET status = 'pending', next_attempt_at = ? WHERE id = ?").bind(run.clock(), d.id).run();
             throw e;
+          } else {
+            await retryLater(e instanceof TallyError ? `Couldn't read the response from Tally: ${e.userMessage}` : "Couldn't read the response from Tally.");
+            continue;
           }
         }
-        cache.set(key, loaded);
+        state.cache.set(key, loaded);
       }
       if (loaded === "gone") {
-        await finish(env, d.id, "dropped", "The response was deleted in Tally before it could be sent.", now);
+        await finish(run, d.id, "dropped", "The response was deleted in Tally before it could be sent.");
         continue;
       }
       if (loaded.submission.isCompleted) {
-        await finish(env, d.id, "dropped", "The person finished the form before this could be sent.", now);
+        await finish(run, d.id, "dropped", "The person finished the form before this could be sent.");
         continue;
       }
       const s = loaded.submission;
-      event = partialEvent(d.id, "PARTIAL_RESPONSE", d.form_id, formName, loaded.questions, s, respondentOf(s), firstActivity(s), lastActivity(s), now);
+      event = partialEvent(d.id, "PARTIAL_RESPONSE", d.form_id, formName, loaded.questions, s, respondentOf(s), firstActivity(s), lastActivity(s), t);
     }
 
-    const result = await deliver(env, fetchFn, dest, event);
-    if (result.ok) {
-      await finish(env, d.id, "sent", null, now);
-    } else if (result.retry && d.attempts + 1 < LIMITS.maxAttempts) {
-      await env.DB.prepare("UPDATE deliveries SET status = 'pending', attempts = attempts + 1, next_attempt_at = ?, last_error = ? WHERE id = ?")
-        .bind(now + RETRY_MS[Math.min(d.attempts, RETRY_MS.length - 1)]!, result.error ?? null, d.id)
-        .run();
-    } else {
+    const result = await deliver(env, run.fetch, dest, event);
+    if (result.ok) await finish(run, d.id, "sent", null);
+    else if (result.retry) await retryLater(result.error ?? "It didn't go through.");
+    else {
       await env.DB.prepare("UPDATE deliveries SET status = 'failed', attempts = attempts + 1, last_error = ? WHERE id = ?")
         .bind(result.error ?? null, d.id)
         .run();
@@ -376,8 +543,11 @@ export async function sendDue(env: Env, acct: AccountRow, tally: Tally, fetchFn:
   }
 }
 
-async function finish(env: Env, id: string, status: "sent" | "dropped", error: string | null, now: number): Promise<void> {
-  await env.DB.prepare("UPDATE deliveries SET status = ?, last_error = ?, sent_at = ? WHERE id = ?").bind(status, error, status === "sent" ? now : null, id).run();
+async function finish(run: Run, id: string, status: "sent" | "dropped", error: string | null): Promise<void> {
+  const t = run.clock();
+  await run.env.DB.prepare("UPDATE deliveries SET status = ?, last_error = ?, sent_at = ? WHERE id = ?")
+    .bind(status, error, status === "sent" ? t : null, id)
+    .run();
 }
 
 export async function deliver(env: Env, fetchFn: Fetch, dest: DestinationRow, event: RelayEvent) {

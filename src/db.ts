@@ -5,6 +5,8 @@ export interface Env {
   BASE_URL: string;
   TOKEN_KEY: string;
   SESSION_SECRET: string;
+  /** "paid" on Workers Paid, which allows far more work per cron run. Anything else means Free. */
+  WORKERS_PLAN?: string;
 }
 
 export interface AccountRow {
@@ -19,6 +21,7 @@ export interface AccountRow {
   next_poll_at: number;
   poll_lock_until: number;
   backoff_s: number;
+  session_version: number;
   last_run_at: number | null;
   last_error: string | null;
 }
@@ -116,12 +119,16 @@ export async function deleteAccount(env: Env, accountId: string): Promise<void> 
 
 const DAY = 86_400_000;
 
-/** Forget old ids and delivery records. Nothing here holds answers, but keep it short anyway. */
+/**
+ * Forget old ids and delivery records. Nothing here holds answers, but keep it short anyway.
+ * Everything goes after 30 days, except that a sent partial that's still unfinished in Tally
+ * is kept while Tally keeps listing it (its last_seen_at keeps moving), so it isn't sent twice.
+ * When polling resumes after a gap, the form's start line moves forward (see app.ts), so a
+ * purged partial from before the gap isn't sent again either.
+ */
 export async function purgeOld(env: Env, now: number): Promise<void> {
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM deliveries WHERE status IN ('sent','failed','dropped') AND created_at < ?").bind(now - 30 * DAY),
-    env.DB.prepare("DELETE FROM deliveries WHERE created_at < ?").bind(now - 45 * DAY),
-    env.DB.prepare("DELETE FROM partials WHERE last_seen_at < ? AND (completed_at IS NOT NULL OR gone_at IS NOT NULL OR forwarded_at IS NULL)").bind(now - 30 * DAY),
-    env.DB.prepare("DELETE FROM partials WHERE last_seen_at < ?").bind(now - 60 * DAY),
+    env.DB.prepare("DELETE FROM deliveries WHERE created_at < ?").bind(now - 30 * DAY),
+    env.DB.prepare("DELETE FROM partials WHERE last_seen_at < ?").bind(now - 30 * DAY),
   ]);
 }
