@@ -21,6 +21,7 @@ export const HOME_CSS = `
 .steps li:before{content:counter(s);position:absolute;left:0;top:0;width:28px;height:28px;border-radius:50%;background:var(--mint);color:var(--accent);font-weight:700;display:grid;place-items:center}
 pre{background:#1f2230;color:#e9e9f2;border-radius:10px;padding:14px;overflow:auto;font-size:.82rem;line-height:1.45}
 ul.plain{padding-left:1.2em}ul.plain li{margin:.25em 0}
+p code{white-space:nowrap;word-break:keep-all}
 `;
 
 const SAMPLE = `{
@@ -103,7 +104,7 @@ export function homeBody(signedIn: boolean): Raw {
 <h2 id="maker">Who made it</h2>
 <div class="card">
 <p>Thomas Sodon is a senior software engineer with more than 20 years of experience, based in New Jersey. He built AlmostSent because Tally users have asked since 2023 for unfinished responses to reach their integrations, and Tally points them to its API. It's free and open source. Email goes straight to him at <a href="mailto:contact@thomassodon.com">contact@thomassodon.com</a>. If anything works differently from what this page says, please write.</p>
-<p class="small muted"><strong>Where AlmostSent is today (December 2026):</strong> brand new, with no users yet. It has an automated test suite and has been checked against Tally's documented API. Expect rough edges, and tell me about them.</p>
+<p class="small muted"><strong>Where AlmostSent is today (December 2026):</strong> brand new, with no users yet. It has an automated test suite that runs against a stand-in built from Tally's API documentation, and it hasn't yet been tried on a live Tally Pro account. Expect rough edges, and tell me about them.</p>
 </div>
 <div class="cta">${start}</div>`;
 }
