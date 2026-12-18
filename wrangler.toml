@@ -1,0 +1,25 @@
+name = "almostsent"
+main = "src/worker.ts"
+compatibility_date = "2026-12-01"
+
+# The hosted copy lives at almostsent.thomassodon.com. Running your own? Change or remove this.
+routes = [{ pattern = "almostsent.thomassodon.com", custom_domain = true }]
+
+# Every minute: check accounts that are due (each one every 5 minutes) and send what's ready.
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "almostsent"
+# The hosted copy's database. Running your own? Use the id from `wrangler d1 create almostsent`.
+database_id = "REPLACE_WITH_DATABASE_ID"
+
+[vars]
+# Public base URL of the app, no trailing slash. For local work, .dev.vars sets
+# BASE_URL=http://localhost:8787, which overrides this.
+BASE_URL = "https://almostsent.thomassodon.com"
+
+# Secrets (set with `wrangler secret put NAME`, or in .dev.vars locally):
+#   TOKEN_KEY       32 random bytes, base64 (encrypts stored keys and addresses)
+#   SESSION_SECRET  32 random bytes, base64 (signs cookies)

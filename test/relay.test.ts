@@ -1,0 +1,265 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { purgeOld } from "../src/db";
+import { hmacBase64, SIGNATURE_HEADER } from "../src/destinations";
+import { LIMITS } from "../src/relay";
+import { Harness, MIN } from "./harness";
+
+let t: Harness;
+beforeEach(() => {
+  t = new Harness();
+});
+
+function events(type?: string) {
+  return t.net.bodies("hooks.example.com").filter((b) => !type || b.eventType === type);
+}
+
+describe("sending unfinished responses", () => {
+  it("sends a partial once, after it has been idle for the wait time", async () => {
+    await t.setup(30);
+    t.now += MIN;
+    const sid = t.tally.answer("formA", t.now, { q1: "Alex", q2: "alex@example.com" });
+    await t.advance(25);
+    expect(events()).toHaveLength(0);
+    await t.advance(15);
+    const sent = events("PARTIAL_RESPONSE");
+    expect(sent).toHaveLength(1);
+    const e = sent[0];
+    expect(e.data.submissionId).toBe(sid);
+    expect(e.data.formName).toBe("Coaching application");
+    expect(e.data.answeredCount).toBe(2);
+    expect(e.data.questionCount).toBe(3);
+    expect(e.data.isCompleted).toBe(false);
+    expect(e.data.fields).toEqual([
+      { key: "question_q1", label: "Name", type: "INPUT_TEXT", value: "Alex" },
+      { key: "question_q2", label: "Email", type: "INPUT_EMAIL", value: "alex@example.com" },
+      { key: "question_q3", label: "What do you want help with?", type: "TEXTAREA", value: null },
+    ]);
+    // Never again, however long we wait.
+    await t.advance(120);
+    expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+    expect(t.rows("SELECT status FROM deliveries")).toEqual([{ status: "sent" }]);
+  });
+
+  it("signs webhook bodies with the destination's own secret", async () => {
+    await t.setup(10);
+    t.tally.answer("formA", t.now, { q1: "Sam" });
+    await t.advance(20);
+    const r = t.net.received.find((x) => x.url.startsWith("https://hooks.example.com"))!;
+    expect(r.headers.get(SIGNATURE_HEADER)).toBe(await hmacBase64(await t.webhookSecret(), r.body));
+    expect(r.headers.get("Tally-Signature")).toBeNull();
+  });
+
+  it("waits again when the person keeps answering", async () => {
+    await t.setup(30);
+    const sid = t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(20);
+    t.tally.answer("formA", t.now, { q2: "alex@example.com" }, sid);
+    await t.advance(20);
+    expect(events()).toHaveLength(0);
+    await t.advance(15);
+    expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+    expect(events()[0].data.answeredCount).toBe(2);
+  });
+
+  it("doesn't send responses last touched before the form was turned on", async () => {
+    t.tally.answer("formA", t.now - 3 * 60 * MIN, { q1: "Old" });
+    await t.setup(30);
+    await t.advance(60);
+    expect(events()).toHaveLength(0);
+  });
+
+  it("does nothing for forms that are off or have nowhere to send", async () => {
+    await t.connect();
+    await t.post("/dashboard/forms/formA/settings", { enabled: "1", idle_minutes: "10" });
+    t.tally.answer("formA", t.now, { q1: "Alex" });
+    const before = t.tally.calls.length;
+    await t.advance(30);
+    expect(t.tally.calls.length).toBe(before);
+  });
+
+  it("polls each account about every 5 minutes, not every minute", async () => {
+    await t.setup(30);
+    const before = t.tally.calls.length;
+    await t.advance(30);
+    const polls = t.tally.calls.slice(before).filter((c) => c.includes("filter=partial"));
+    expect(polls.length).toBeGreaterThanOrEqual(6);
+    expect(polls.length).toBeLessThanOrEqual(7);
+  });
+
+  it("drops a delivery when the response is finished before it goes out", async () => {
+    t.net.status.set("hooks.example.com", 500);
+    await t.setup(10);
+    const sid = t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(15);
+    // Tried once; the destination failed, so it waits for a retry.
+    expect(events()).toHaveLength(1);
+    t.net.status.delete("hooks.example.com");
+    t.tally.complete("formA", sid, t.now);
+    await t.advance(10);
+    // The retry is dropped (they finished), and a completed event goes out instead.
+    expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+    const statuses = t.rows<{ event_type: string; status: string }>("SELECT event_type, status FROM deliveries ORDER BY created_at");
+    expect(statuses).toEqual([
+      { event_type: "PARTIAL_RESPONSE", status: "dropped" },
+      { event_type: "PARTIAL_COMPLETED", status: "sent" },
+    ]);
+  });
+
+  it("forwards each partial to every destination of the form", async () => {
+    await t.setup(10);
+    await t.post("/dashboard/forms/formA/destinations", { kind: "discord", url: "https://discord.com/api/webhooks/1/abc" });
+    t.tally.answer("formA", t.now, { q1: "@everyone hi" });
+    await t.advance(20);
+    expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+    const d = t.net.bodies("discord.com");
+    expect(d).toHaveLength(1);
+    expect(d[0].allowed_mentions).toEqual({ parse: [] });
+    expect(d[0].content).toContain("@everyone hi");
+  });
+});
+
+describe("finishing later", () => {
+  for (const inPlace of [true, false]) {
+    it(`sends PARTIAL_COMPLETED when the person comes back and submits (${inPlace ? "same id" : "new id"})`, async () => {
+      t.tally.completeInPlace = inPlace;
+      await t.setup(10);
+      const sid = t.tally.answer("formA", t.now, { q1: "Alex" });
+      await t.advance(20);
+      expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+      const doneId = t.tally.complete("formA", sid, t.now);
+      await t.advance(10);
+      const done = events("PARTIAL_COMPLETED");
+      expect(done).toHaveLength(1);
+      expect(done[0].data.submissionId).toBe(sid);
+      expect(done[0].data.completedSubmissionId).toBe(doneId);
+      await t.advance(30);
+      expect(events("PARTIAL_COMPLETED")).toHaveLength(1);
+    });
+  }
+
+  it("sends nothing for a response finished before it was ever sent", async () => {
+    await t.setup(30);
+    const sid = t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(10);
+    t.tally.complete("formA", sid, t.now);
+    await t.advance(60);
+    expect(events()).toHaveLength(0);
+  });
+
+  it("marks a deleted partial as gone, without a completed event", async () => {
+    t.tally.completeInPlace = false;
+    await t.setup(10);
+    const sid = t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(20);
+    t.tally.remove("formA", sid);
+    await t.advance(10);
+    expect(events("PARTIAL_COMPLETED")).toHaveLength(0);
+    expect(t.rows("SELECT gone_at IS NOT NULL AS gone FROM partials")).toEqual([{ gone: 1 }]);
+  });
+});
+
+describe("failures", () => {
+  it("retries a failing destination with growing waits, then gives up", async () => {
+    t.net.status.set("hooks.example.com", 500);
+    await t.setup(10);
+    t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(15);
+    expect(events()).toHaveLength(1);
+    let d = t.rows<{ status: string; attempts: number; next_attempt_at: number }>("SELECT * FROM deliveries")[0]!;
+    expect(d.status).toBe("pending");
+    expect(d.attempts).toBe(1);
+    expect(d.next_attempt_at - t.now).toBeGreaterThan(0);
+    // Recovers on the next try.
+    t.net.status.delete("hooks.example.com");
+    await t.advance(10);
+    expect(events()).toHaveLength(2);
+    d = t.rows<{ status: string; attempts: number; next_attempt_at: number }>("SELECT * FROM deliveries")[0]!;
+    expect(d.status).toBe("sent");
+  });
+
+  it("stops after the last attempt", async () => {
+    t.net.status.set("hooks.example.com", 503);
+    await t.setup(10);
+    t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(3 * 24 * 60);
+    expect(events()).toHaveLength(LIMITS.maxAttempts);
+    expect(t.rows("SELECT status FROM deliveries")).toEqual([{ status: "failed" }]);
+  });
+
+  it("doesn't retry when the webhook is gone (404)", async () => {
+    t.net.status.set("hooks.example.com", 404);
+    await t.setup(10);
+    t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(120);
+    expect(events()).toHaveLength(1);
+    expect(t.rows("SELECT status FROM deliveries")).toEqual([{ status: "failed" }]);
+  });
+
+  it("stops polling when Tally rejects the key, and says so", async () => {
+    await t.setup(10);
+    t.tally.keys.clear();
+    await t.advance(10);
+    expect(t.rows("SELECT key_status FROM accounts")).toEqual([{ key_status: "invalid" }]);
+    const before = t.tally.calls.length;
+    await t.advance(30);
+    expect(t.tally.calls.length).toBe(before);
+    const page = await (await t.call("/dashboard")).text();
+    expect(page).toContain("Sending has stopped");
+    // Connecting a working key starts it again.
+    t.tally.keys.add("tly-new-key-9999999");
+    await t.connect("tly-new-key-9999999");
+    expect(t.rows("SELECT key_status FROM accounts")).toEqual([{ key_status: "ok" }]);
+  });
+
+  it("backs off when Tally rate-limits", async () => {
+    await t.setup(10);
+    t.tally.failWith = { status: 429, count: 1 };
+    t.now += 5 * MIN;
+    await t.run();
+    const a = t.rows<{ backoff_s: number; next_poll_at: number }>("SELECT backoff_s, next_poll_at FROM accounts")[0]!;
+    expect(a.backoff_s).toBe(300);
+    expect(a.next_poll_at).toBe(t.now + 300_000);
+  });
+
+  it("records a Tally outage on the account and keeps going", async () => {
+    await t.setup(10);
+    t.tally.failWith = { status: 503, count: 1 };
+    t.now += 5 * MIN;
+    await t.run();
+    expect(t.rows<{ last_error: string }>("SELECT last_error FROM forms")[0]!.last_error).toContain("Tally had a problem");
+    t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(20);
+    expect(events("PARTIAL_RESPONSE")).toHaveLength(1);
+    expect(t.rows("SELECT last_error FROM forms")).toEqual([{ last_error: null }]);
+  });
+
+  it("stays within its request budget on big forms", async () => {
+    await t.setup(10);
+    for (let i = 0; i < 2600; i++) t.tally.answer("formA", t.now, { q1: `p${i}` });
+    const before = t.tally.calls.length;
+    t.now += 5 * MIN;
+    await t.run();
+    expect(t.tally.calls.length - before).toBeLessThanOrEqual(LIMITS.callsPerRun);
+    expect(t.rows<{ last_error: string }>("SELECT last_error FROM forms")[0]!.last_error).toContain("more than 2000");
+  });
+});
+
+describe("housekeeping", () => {
+  it("forgets finished records after 30 days", async () => {
+    await t.setup(10);
+    t.tally.answer("formA", t.now, { q1: "Alex" });
+    await t.advance(20);
+    expect(t.rows("SELECT * FROM deliveries")).toHaveLength(1);
+    await purgeOld(t.env, t.now + 31 * 24 * 60 * MIN);
+    expect(t.rows("SELECT * FROM deliveries")).toHaveLength(0);
+  });
+
+  it("never stores answers", async () => {
+    await t.setup(10);
+    t.tally.answer("formA", t.now, { q1: "Very Secret Name", q2: "secret@example.com" });
+    await t.advance(30);
+    const dump = JSON.stringify(t.raw.prepare("SELECT * FROM partials").all()) + JSON.stringify(t.raw.prepare("SELECT * FROM deliveries").all());
+    expect(dump).not.toContain("Very Secret");
+    expect(dump).not.toContain("secret@example.com");
+  });
+});

@@ -1,0 +1,22 @@
+{
+  "name": "almostsent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Free, open-source relay that forwards Tally partial (unfinished) submissions to your webhook, Slack or Discord",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init:local": "wrangler d1 execute almostsent --local --file=schema.sql",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7",
+    "wrangler": "^4.176.0"
+  }
+}
