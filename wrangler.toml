@@ -14,7 +14,7 @@ crons = ["* * * * *", "17 4 * * *"]
 binding = "DB"
 database_name = "almostsent"
 # The hosted copy's database. Running your own? Use the id from `wrangler d1 create almostsent`.
-database_id = "REPLACE_WITH_DATABASE_ID"
+database_id = "db1509fa-9ad8-4284-98d2-72bfdcaaadf1"
 
 [vars]
 # Public base URL of the app, no trailing slash. For local work, .dev.vars sets
